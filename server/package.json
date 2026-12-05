@@ -1,0 +1,1 @@
+{"description":"Public mailbox relay for the FrancoBase core (WantPrompt relay tunnel)","engines":{"node":">=18"},"main":"index.js","name":"francobase-relay","scripts":{"start":"node index.js"},"version":"1.0.0"}
