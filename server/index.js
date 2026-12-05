@@ -12,7 +12,12 @@
 //
 // Env: PORT (Render sets it), RELAY_TOKEN (shared secret for the VM leg).
 // Public leg is open by design — the core's own auth (relay keys / JWT)
-// gates sensitive actions. Body cap 1 MB, queue cap 100 jobs.
+// gates sensitive actions. Body cap 25 MB, queue cap 100 jobs.
+// 2026-12-05: raised from 1 MB — AdForge MP4 downloads are ~2.5 MB and
+// PNGs run up to ~700 KB (base64 inflates them ~4/3 on the /result leg),
+// so the old cap 502'd every video download. The VM client caps results
+// at 20 MB (MAX_RESULT_BODY in bin/relay-tunnel-client.js); keep the two
+// in step.
 "use strict";
 const http = require("http");
 
@@ -20,7 +25,7 @@ const PORT = Number(process.env.PORT || 8899);
 const TOKEN = process.env.RELAY_TOKEN || "";
 const POLL_HOLD_MS = 20000;
 const PUBLIC_WAIT_MS = 45000;
-const MAX_BODY = 1024 * 1024;
+const MAX_BODY = 25 * 1024 * 1024;
 const MAX_QUEUE = 100;
 
 let seq = 0;
