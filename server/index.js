@@ -18,8 +18,8 @@ const http = require("http");
 
 const PORT = Number(process.env.PORT || 8899);
 const TOKEN = process.env.RELAY_TOKEN || "";
-const POLL_HOLD_MS = 25000;
-const PUBLIC_WAIT_MS = 30000;
+const POLL_HOLD_MS = 20000;
+const PUBLIC_WAIT_MS = 45000;
 const MAX_BODY = 1024 * 1024;
 const MAX_QUEUE = 100;
 
@@ -60,9 +60,15 @@ function json(res, status, obj) {
   res.end(b);
 }
 function deliver(job) {
-  // Give a queued job to the oldest waiting poll, else leave it queued.
-  if (waiters.length > 0) {
-    const w = waiters.shift();
+  // Give a queued job to the oldest LIVE waiting poll, else leave it queued.
+  // A waiter goes stale when its poller disconnects early (client restart,
+  // curl timeout) — the timer alone does not remove it until it fires, so
+  // sending to a dead response would silently LOSE the job (this 504'd a
+  // live request on 2026-12-04). Prune dead waiters as we go.
+  while (waiters.length > 0) {
+    const w = waiters[0];
+    if (w.res.destroyed || w.res.writableEnded) { waiters.shift(); clearTimeout(w.timer); continue; }
+    waiters.shift();
     clearTimeout(w.timer);
     json(w.res, 200, job);
     return true;
@@ -88,6 +94,9 @@ const server = http.createServer((req, res) => {
   // ---- VM leg: long-poll for work ----
   if (req.method === "GET" && path === "/poll") {
     if (!authed(req)) return json(res, 401, { ok: false, error: "bad token" });
+    for (let i = waiters.length - 1; i >= 0; i--) {
+      if (waiters[i].res.destroyed || waiters[i].res.writableEnded) { clearTimeout(waiters[i].timer); waiters.splice(i, 1); }
+    }
     if (queue.length > 0) return json(res, 200, queue.shift());
     const timer = setTimeout(() => {
       const i = waiters.findIndex((w) => w.res === res);
