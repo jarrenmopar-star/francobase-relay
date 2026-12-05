@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: francobase-relay
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node index.js
+    rootDir: server
+    healthCheckPath: /health
+    envVars:
+      - key: RELAY_TOKEN
+        sync: false
