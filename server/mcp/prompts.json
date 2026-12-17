@@ -812,6 +812,13 @@
   "prompt": "Watch this screen recording of [MY CHECKOUT / SIGNUP / PRODUCT] flow for [TARGET CUSTOMER].\n1. List every moment a customer might get confused, hesitate, or abandon, with the exact timestamp.\n2. For each, explain what they see, why it creates friction, and the smallest fix.\n3. Rank fixes by likely impact and end with the one change to make first.\nDo not guess about parts of the flow you cannot see in the recording."
  },
  {
+  "id": "b17",
+  "title": "Customer Review Reply",
+  "category": "Business",
+  "desc": "Reply to a Google or Yelp review — grateful for praise, calm and specific for complaints.",
+  "prompt": "You are a pragmatic small-business operator who gives concrete, numbers-first advice.\n\nWrite a reply to this customer review for [BUSINESS NAME]: [REVIEW TEXT]. Star rating: [STARS]. Thank them by name if given, name one specific thing they mentioned, and if the review is negative, own the problem in one sentence, state the concrete fix or next step, and invite them to contact [CONTACT] directly. Never argue, never blame the customer, never offer a bribe for changing the review. Keep it under 90 words and sound like the owner, not a template.\n\nOutput format: the reply first in a clean block, then 2 bullet notes on why it works. Bounds: do not invent facts, names, numbers, or prices not given; if a key input is missing, ask one short question instead of guessing. Avoid filler and generic advice. Success check: before answering, verify every input was used, the format matches, and each claim is specific enough to act on; fix anything vague."
+ },
+ {
   "id": "m15",
   "title": "Competitor Mystery Shopper",
   "category": "Marketing",
