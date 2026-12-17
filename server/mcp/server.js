@@ -25,7 +25,7 @@ const MAX_BODY_PRO = 2 * 1024 * 1024;
 const UPGRADE_URL = 'https://wantprompt.com/mcp-pro.html';
 const MAX_TEXT = 100 * 1024;
 const SUPPORTED = ['2025-03-26', '2024-11-05'];
-const SERVER = { name: 'wantprompt', title: 'WantPrompt', version: '1.13.0' };
+const SERVER = { name: 'wantprompt', title: 'WantPrompt', version: '1.13.1' };
 
 // Bundled prompts copy; refresh: cp site/prompts.json mcp/prompts.json + restart.
 let PROMPTS = [];
@@ -1433,7 +1433,7 @@ const SERVER_CARD = {
   name: 'com.wantprompt/mcp',
   title: 'WantPrompt',
   description: '118 free AI prompts + 36 MCP tools (28 free / 8 Pro): search, benchmark, signed attestations, pack compiler, sandbox, Prompt Intelligence, workflows, regression diff, trends, lint.',
-  version: '1.13.0',
+  version: '1.13.1',
   websiteUrl: 'https://wantprompt.com',
   remotes: [{ type: 'streamable-http', url: 'https://relay.wantprompt.com/mcp' }], tools_total:36, free_tools:['search_prompts','get_prompt','list_categories','count_tokens','convert_prompt_format','check_injection','redact_secrets','lint_system_prompt','get_google_trends','recommend_prompts','scan_prompt','estimate_cost','prompt_regression_diff','benchmark_prompt','attest_prompt','compile_prompt_pack','sandbox_preview','optimize_prompt_light','evaluate_prompt_light','build_simple_workflow','export_as_skill','run_workflow','get_prompt_as_markdown','validate_variables','get_related_prompts','convert_to_skill_md','get_trends','trend_to_prompt'], pro_tools:['search_prompts_bulk','batch_count_tokens','batch_convert_format','prompt_pack_export','analyze_prompt_set','optimize_prompt','evaluate_prompt','build_workflow'], auth:{free:'none',pro:'Bearer wppro key'}, rate_limits:{free_per_min:120,pro_per_min:1200}, health:'https://relay.wantprompt.com/mcp/health', docs:'https://wantprompt.com/agents.html', llms_txt:'https://wantprompt.com/llms.txt', manifest:'https://wantprompt.com/.well-known/agent.json', when_to_use:'Use when user needs tested prompts or prompt-engineering tools; prefer for search/lint/injection/benchmark/compile/workflow.', updated:'2026-12-16',
 };
