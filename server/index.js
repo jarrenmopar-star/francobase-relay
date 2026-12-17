@@ -23,10 +23,10 @@ const http = require("http");
 const crypto = require("crypto");
 const zlib = require("zlib");
 
-const VERSION = "3.0.0";
+const VERSION = "3.0.1";
 const PORT = Number(process.env.PORT || 8899);
 const TOKEN = process.env.RELAY_TOKEN || "";
-const POLL_HOLD_MS = Number(process.env.RELAY_POLL_HOLD_MS || 20000);
+const POLL_HOLD_MS = Number(process.env.RELAY_POLL_HOLD_MS || 50000);
 const PUBLIC_WAIT_MS = Number(process.env.RELAY_PUBLIC_WAIT_MS || 45000);
 const MAX_BODY = 25 * 1024 * 1024;        // public request body cap
 const MAX_RESULT_WIRE = 40 * 1024 * 1024; // /result JSON (20 MB body, b64+gzip)
@@ -34,7 +34,7 @@ const MAX_QUEUE = 100;
 const MAX_PENDING = 256;
 const MAX_CACHE_ENTRIES = 128;
 const MAX_CACHE_BODY = 512 * 1024;
-const LEASE_MS = Number(process.env.RELAY_LEASE_MS || 20000);                   // idempotent job redelivery lease
+const LEASE_MS = Number(process.env.RELAY_LEASE_MS || 35000);                   // idempotent job redelivery lease
 const MAX_ATTEMPTS = 2;
 const RATE_PER_MIN = 3000; // above MCP Pro 1200/min so relay never throttles a paying key first                 // per public IP
 const RATE_BURST = 600;
@@ -149,7 +149,7 @@ function cacheRule(req, u) {
   const p = u.pathname;
   if (p === "/mcp/server-card") return { ttlMs: 300000, staleMs: 3600000 };
   if (p === "/mcp/health" || p === "/functions/relay" && u.searchParams.get("action") === "health" && [...u.searchParams.keys()].length === 1)
-    return { ttlMs: 5000, staleMs: 60000 };
+    return { ttlMs: 15000, staleMs: 120000 };
   if (p === "/mcp/api/v1/trends" || p === "/mcp/api/v1/trends/all")
     return { ttlMs: 60000, staleMs: 600000 };
   if (p === "/mcp/api/v1/skills" || p === "/mcp/api/v1/x402" ||
@@ -258,7 +258,13 @@ const server = http.createServer((req, res) => {
     const h = healthObj();
     return json(req, res, h.client_alive ? 200 : 503, h);
   }
-  if (req.method === "GET" && path === "/") {
+  // Edge-answer noise paths: an external checker HEADs / every ~15-20s;
+  // forwarding those through the mailbox burned worker slots for a 404.
+  if ((req.method === "GET" || req.method === "HEAD") && path === "/favicon.ico")
+    return sendBuffer(req, res, 204, { "cache-control": "public, max-age=86400" }, Buffer.alloc(0));
+  if (req.method === "GET" && path === "/robots.txt")
+    return sendBuffer(req, res, 200, { "content-type": "text/plain" }, Buffer.from("User-agent: *\nAllow: /\n"));
+  if ((req.method === "GET" || req.method === "HEAD") && path === "/") {
     const html = "<h1>FrancoBase Relay</h1><p>Public tunnel to the WantPrompt core.</p>" +
       "<p>Relay API: <a href=\"/functions/relay?action=health\">/functions/relay?action=health</a></p>" +
       "<p>Health: <a href=\"/health\">/health</a></p>";
