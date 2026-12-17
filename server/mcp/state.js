@@ -8,14 +8,17 @@ const CONN = process.env.NEON_DIRECT_URL || '';
 const cache = {};
 let ready = false;
 async function sql(query, params) {
-  const host = new URL(CONN).hostname;
+  let host = new URL(CONN).hostname;
+  // Neon HTTP SQL API lives on the pooler host; direct host 404s.
+  const first = host.split('.')[0];
+  if (!first.endsWith('-pooler')) host = first + '-pooler' + host.slice(first.length);
   const r = await fetch(`https://${host}/sql`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Neon-Connection-String': CONN },
     body: JSON.stringify({ query, params: params || [] }),
     signal: AbortSignal.timeout(15000),
   });
-  if (!r.ok) throw new Error('neon sql ' + r.status);
+  if (!r.ok) throw new Error('neon sql ' + r.status + ' ' + (await r.text()).slice(0,200));
   return r.json();
 }
 async function init() {

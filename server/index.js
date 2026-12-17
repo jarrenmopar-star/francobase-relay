@@ -557,7 +557,7 @@ server.maxRequestsPerSocket = 1000;
 
 if (mcpEmbed) mcpEmbed.init()
   .then((mode) => { mcpStateMode = mode; console.log("mcp embed ready, state=" + mode); })
-  .catch((e) => { mcpStateMode = "failed"; console.error("mcp embed init failed, mailbox fallback:", e.message); });
+  .catch((e) => { mcpStateMode = "failed: " + String(e.message).slice(0,160); console.error("mcp embed init failed, mailbox fallback:", e.message); });
 server.listen(PORT, () => {
   console.log("francobase-relay v" + VERSION + " listening on " + PORT +
     " (token " + (TOKEN ? "set" : "MISSING — VM leg fail-closed") + ")");
