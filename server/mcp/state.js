@@ -4,7 +4,11 @@
 // Docs: pro-keys {keys:[...]}, bounty [...], attest-seed {seed:hex}
 const fs = require('fs');
 const path = require('path');
-const CONN = process.env.NEON_DIRECT_URL || '';
+const CONN = (process.env.FB_PG_HOST && process.env.FB_APP_DB_PASSWORD)
+  ? 'postgresql://' + encodeURIComponent(process.env.FB_PG_USER || 'neondb_owner') + ':' +
+    encodeURIComponent(process.env.FB_APP_DB_PASSWORD) + '@' + process.env.FB_PG_HOST + ':' +
+    (process.env.FB_PG_PORT || '5432') + '/' + (process.env.FB_PG_DATABASE || 'neondb') + '?sslmode=require'
+  : (process.env.NEON_DIRECT_URL || '');
 const cache = {};
 let ready = false;
 async function sql(query, params) {
@@ -26,6 +30,10 @@ async function sql(query, params) {
 }
 async function init() {
   if (!CONN) { ready = true; return 'file'; }
+  try { return await initNeon(); }
+  catch (e) { console.error('neon state failed, file fallback:', e.message); ready = true; return 'file'; }
+}
+async function initNeon() {
   await sql('CREATE TABLE IF NOT EXISTS wp_mcp_state (k text PRIMARY KEY, v jsonb NOT NULL, updated_at timestamptz DEFAULT now())');
   const out = await sql('SELECT k, v FROM wp_mcp_state');
   for (const row of out.rows || []) cache[row.k] = row.v;

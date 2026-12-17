@@ -381,7 +381,11 @@ const server = http.createServer((req, res) => {
   if (bucket.concurrent >= MAX_CONCURRENT_PER_IP)
     return json(req, res, 429, { ok: false, error: "too many concurrent requests" }, { "retry-after": "5" });
 
-  if (mcpEmbed && (mcpStateMode === "neon" || mcpStateMode === "file") && (path === "/mcp" || path.startsWith("/mcp/"))) {
+  // Stateful MCP paths stay on the VM mailbox (durable Pro keys, claim,
+  // attestation seed, bounty); stateless free traffic answers in-process.
+  const statefulMcp = req.headers.authorization || path === "/mcp/claim" ||
+    path.startsWith("/mcp/api/v1/attestation") || path.startsWith("/mcp/api/v1/bounty");
+  if (mcpEmbed && (mcpStateMode === "neon" || mcpStateMode === "file") && !statefulMcp && (path === "/mcp" || path.startsWith("/mcp/"))) {
     try { return mcpEmbed.handler(req, res); }
     catch (e) {
       console.error("mcp embed handler error:", e.message);
