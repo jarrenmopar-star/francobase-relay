@@ -1,175 +1,416 @@
-// francobase-relay — public mailbox relay for the FrancoBase core.
+// francobase-relay v3 — public mailbox relay for the FrancoBase core.
 // Node stdlib only. No dependencies.
 //
-// The VM cannot host Cloudflare Tunnel (egress proxy MITMs TLS and breaks
-// HTTP/2 + Go ClientHellos; direct egress to the edge is gateway-blocked;
-// QUIC/UDP is blocked). So this relay is the tunnel instead:
-//   public request -> Render service (this file) -> queued job
-//   VM client long-polls /poll -> forwards job to local core (127.0.0.1:8080)
-//   VM client POSTs /result -> waiting public request is answered.
-// Everything on the VM->relay leg is plain HTTPS (http/1.1), which the
-// egress proxy handles fine (same as curl).
+// Why a mailbox: the VM cannot host Cloudflare Tunnel (egress proxy MITMs
+// TLS and breaks HTTP/2 + Go ClientHellos; direct egress is intercepted;
+// QUIC/UDP blocked). So: public request -> this Render service -> queued
+// job -> VM client long-polls /poll (plain HTTPS/1.1, proxy-safe) ->
+// forwards to local core -> POSTs /result -> public request answered.
 //
-// Env: PORT (Render sets it), RELAY_TOKEN (shared secret for the VM leg).
-// Public leg is open by design — the core's own auth (relay keys / JWT)
-// gates sensitive actions. Body cap 25 MB, queue cap 100 jobs.
-// 2026-12-05: raised from 1 MB — AdForge MP4 downloads are ~2.5 MB and
-// PNGs run up to ~700 KB (base64 inflates them ~4/3 on the /result leg),
-// so the old cap 502'd every video download. The VM client caps results
-// at 20 MB (MAX_RESULT_BODY in bin/relay-tunnel-client.js); keep the two
-// in step.
+// v3 (2026-12-16) vs v2:
+//  - Parallel: many VM pollers at once (v2 client was strictly serial, so
+//    one slow job head-of-line blocked health + every MCP call).
+//  - Edge cache for safe public GETs (server-card, health, trends, ...)
+//    with stale-if-error, so repeat reads never enter the mailbox.
+//  - gzip on both VM legs + public leg; header fidelity preserved.
+//  - Lease/redelivery for idempotent methods, result retry tolerance,
+//    heartbeat-aware health, per-IP rate + concurrency limits, pending cap.
+//  - Fail-closed VM auth, header-only token, constant-time compare.
+// Backward compatible: a v2 client (plain JSON, header token) still works,
+// and a v3 client works against a v2 server (it just gets no cache/gzip).
 "use strict";
 const http = require("http");
+const crypto = require("crypto");
+const zlib = require("zlib");
 
+const VERSION = "3.0.0";
 const PORT = Number(process.env.PORT || 8899);
 const TOKEN = process.env.RELAY_TOKEN || "";
-const POLL_HOLD_MS = 20000;
-const PUBLIC_WAIT_MS = 45000;
-const MAX_BODY = 25 * 1024 * 1024;
+const POLL_HOLD_MS = Number(process.env.RELAY_POLL_HOLD_MS || 20000);
+const PUBLIC_WAIT_MS = Number(process.env.RELAY_PUBLIC_WAIT_MS || 45000);
+const MAX_BODY = 25 * 1024 * 1024;        // public request body cap
+const MAX_RESULT_WIRE = 40 * 1024 * 1024; // /result JSON (20 MB body, b64+gzip)
 const MAX_QUEUE = 100;
+const MAX_PENDING = 256;
+const MAX_CACHE_ENTRIES = 128;
+const MAX_CACHE_BODY = 512 * 1024;
+const LEASE_MS = Number(process.env.RELAY_LEASE_MS || 20000);                   // idempotent job redelivery lease
+const MAX_ATTEMPTS = 2;
+const RATE_PER_MIN = 3000; // above MCP Pro 1200/min so relay never throttles a paying key first                 // per public IP
+const RATE_BURST = 600;
+const MAX_CONCURRENT_PER_IP = 128;
+const CLIENT_ALIVE_MS = Number(process.env.RELAY_CLIENT_ALIVE_MS || 35000);
 
-let seq = 0;
-const queue = [];            // jobs waiting for the VM client
-const pending = new Map();   // jobId -> { res, timer } (public request waiting)
-const waiters = [];          // poll responses waiting for a job
+const queue = [];              // jobs waiting for a VM poller
+const pending = new Map();     // jobId -> {res, timer, cacheKey, cacheRule, reqHeaders, method, ip}
+const delivered = new Map();   // jobId -> {job, leasedAt, attempts}
+const waiters = [];            // poll responses waiting for a job
+const cache = new Map();       // key -> {status, headers, body, storedAt, ttlMs, staleMs}
+const buckets = new Map();     // ip -> {tokens, updatedAt, concurrent}
+let lastClientAt = 0;
+let cacheHits = 0, cacheMisses = 0, cacheStale = 0;
+let jobsDone = 0, jobsTimedOut = 0, jobsRedelivered = 0;
+const startedAt = Date.now();
 
-function rid() {
-  seq += 1;
-  return "job_" + Date.now().toString(36) + "_" + seq + "_" +
-    Math.random().toString(36).slice(2, 8);
-}
+function rid() { return "job_" + crypto.randomUUID(); }
+
 function authed(req) {
-  if (!TOKEN) return true; // no token configured: allow (dev only)
+  if (!TOKEN) return false; // fail closed (v2 failed open in dev mode)
   const h = req.headers["x-relay-token"];
-  if (h && h === TOKEN) return true;
-  try {
-    const u = new URL(req.url, "http://x");
-    if (u.searchParams.get("token") === TOKEN) return true;
-  } catch (e) { /* ignore */ }
-  return false;
+  if (typeof h !== "string" || h.length !== TOKEN.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(h), Buffer.from(TOKEN));
 }
+
+function clientIp(req) {
+  const xff = req.headers["x-forwarded-for"];
+  if (typeof xff === "string" && xff.trim()) { const parts = xff.split(","); return parts[parts.length - 1].trim(); } // rightmost = trusted proxy entry
+  return req.socket.remoteAddress || "unknown";
+}
+
+function rateOk(ip) {
+  const now = Date.now();
+  let b = buckets.get(ip);
+  if (!b) { b = { tokens: RATE_BURST, updatedAt: now, concurrent: 0 }; buckets.set(ip, b); }
+  const refill = ((now - b.updatedAt) / 60000) * RATE_PER_MIN;
+  b.tokens = Math.min(RATE_BURST, b.tokens + refill);
+  b.updatedAt = now;
+  if (b.tokens < 1) return false;
+  b.tokens -= 1;
+  return true;
+}
+
 function readBody(req, cap, cb) {
   const chunks = [];
-  let size = 0, tooBig = false;
+  let size = 0, done = false;
+  const timer = setTimeout(() => { finish(null, true); req.destroy(); }, 60000);
+  const finish = (buf, tooBig) => {
+    if (!done) { done = true; clearTimeout(timer); cb(buf, tooBig); }
+  };
   req.on("data", (c) => {
     size += c.length;
-    if (size > cap) { tooBig = true; return; }
+    if (size > cap) { finish(null, true); req.destroy(); return; }
     chunks.push(c);
   });
-  req.on("end", () => cb(tooBig ? null : Buffer.concat(chunks), tooBig));
-  req.on("error", () => cb(null, true));
+  req.on("end", () => finish(Buffer.concat(chunks), false));
+  req.on("error", () => finish(null, true));
+  req.on("aborted", () => finish(null, true));
 }
-function json(res, status, obj) {
-  const b = Buffer.from(JSON.stringify(obj));
-  res.writeHead(status, { "content-type": "application/json", "content-length": b.length });
-  res.end(b);
+
+const HOP_HEADERS = new Set([
+  "connection", "keep-alive", "proxy-connection", "te", "trailer",
+  "transfer-encoding", "upgrade", "content-length", "host",
+]);
+function sanitizeHeaders(headers) {
+  const out = {};
+  for (const [k, v] of Object.entries(headers || {})) {
+    const key = String(k).toLowerCase();
+    if (HOP_HEADERS.has(key)) continue;
+    if (!/^[a-z0-9!#$%&'*+.^_`|~-]+$/.test(key)) continue;
+    const val = Array.isArray(v) ? v.join(", ") : String(v);
+    if (/[\r\n]/.test(val) || val.length > 8192) continue;
+    out[key] = val;
+  }
+  return out;
+}
+
+function acceptsGzip(req) {
+  const ae = req.headers["accept-encoding"];
+  return typeof ae === "string" && /\bgzip\b/.test(ae);
+}
+const COMPRESSIBLE = /^(text\/|application\/(json|javascript|xml|xhtml)|image\/svg)/;
+
+function sendBuffer(req, res, status, headers, body, extra) {
+  if (res.writableEnded || res.destroyed) return;
+  const h = Object.assign({}, headers, extra || {});
+  let payload = body;
+  if (req.method !== "HEAD" && body.length > 1024 && !h["content-encoding"] &&
+      COMPRESSIBLE.test(h["content-type"] || "") && acceptsGzip(req)) {
+    payload = zlib.gzipSync(body, { level: 6 });
+    h["content-encoding"] = "gzip";
+    h["vary"] = "accept-encoding";
+  }
+  h["content-length"] = String(req.method === "HEAD" ? body.length : payload.length);
+  try {
+    res.writeHead(status, h);
+    res.end(req.method === "HEAD" ? undefined : payload);
+  } catch (e) { try { res.destroy(); } catch (_) {} }
+}
+function json(req, res, status, obj, extra) {
+  sendBuffer(req, res, status,
+    { "content-type": "application/json", "cache-control": "no-store" },
+    Buffer.from(JSON.stringify(obj)), extra);
+}
+
+// ---- Edge cache rules: only safe, public, unauthenticated GETs ----
+function cacheRule(req, u) {
+  if (req.method !== "GET" && req.method !== "HEAD") return null;
+  if (req.headers.authorization || req.headers.cookie ||
+      req.headers["x-api-key"] || req.headers["x-relay-token"]) return null;
+  const p = u.pathname;
+  if (p === "/mcp/server-card") return { ttlMs: 300000, staleMs: 3600000 };
+  if (p === "/mcp/health" || p === "/functions/relay" && u.searchParams.get("action") === "health" && [...u.searchParams.keys()].length === 1)
+    return { ttlMs: 5000, staleMs: 60000 };
+  if (p === "/mcp/api/v1/trends" || p === "/mcp/api/v1/trends/all")
+    return { ttlMs: 60000, staleMs: 600000 };
+  if (p === "/mcp/api/v1/skills" || p === "/mcp/api/v1/x402" ||
+      p === "/mcp/api/v1/attestation/public-key" || p === "/mcp/api/v1/bounty/stats" ||
+      p.startsWith("/.well-known/") || p.startsWith("/mcp/.well-known/"))
+    return { ttlMs: 120000, staleMs: 3600000 };
+  return null;
+}
+function cacheGet(key, rule) {
+  const e = cache.get(key);
+  if (!e) return null;
+  const age = Date.now() - e.storedAt;
+  if (age <= rule.ttlMs) return { entry: e, age, stale: false };
+  if (age <= rule.ttlMs + rule.staleMs) return { entry: e, age, stale: true };
+  cache.delete(key);
+  return null;
+}
+function cachePut(key, rule, status, headers, body) {
+  if (status !== 200 || body.length > MAX_CACHE_BODY) return;
+  if (headers["set-cookie"] || /no-store|private/.test(headers["cache-control"] || "")) return;
+  if (cache.size >= MAX_CACHE_ENTRIES && !cache.has(key)) {
+    cache.delete(cache.keys().next().value); // evict oldest
+  }
+  const h = Object.assign({}, headers);
+  delete h["content-encoding"]; // body is stored decoded
+  cache.set(key, { status, headers: h, body, storedAt: Date.now() });
+}
+
+// ---- Job delivery with leases ----
+function pruneWaiters() {
+  for (let i = waiters.length - 1; i >= 0; i--) {
+    if (waiters[i].res.destroyed || waiters[i].res.writableEnded) {
+      clearTimeout(waiters[i].timer); waiters.splice(i, 1);
+    }
+  }
+}
+function sendJob(waiter, job) {
+  const payload = Buffer.from(JSON.stringify(job));
+  const headers = { "content-type": "application/json", "cache-control": "no-store" };
+  let body = payload;
+  if (waiter.gzip && payload.length > 4096) {
+    body = zlib.gzipSync(payload, { level: 6 });
+    headers["content-encoding"] = "gzip";
+  }
+  headers["content-length"] = String(body.length);
+  try { waiter.res.writeHead(200, headers); waiter.res.end(body); return true; }
+  catch (e) { return false; }
 }
 function deliver(job) {
-  // Give a queued job to the oldest LIVE waiting poll, else leave it queued.
-  // A waiter goes stale when its poller disconnects early (client restart,
-  // curl timeout) — the timer alone does not remove it until it fires, so
-  // sending to a dead response would silently LOSE the job (this 504'd a
-  // live request on 2026-12-04). Prune dead waiters as we go.
+  pruneWaiters();
   while (waiters.length > 0) {
-    const w = waiters[0];
-    if (w.res.destroyed || w.res.writableEnded) { waiters.shift(); clearTimeout(w.timer); continue; }
-    waiters.shift();
+    const w = waiters.shift();
     clearTimeout(w.timer);
-    json(w.res, 200, job);
-    return true;
+    if (sendJob(w, job)) {
+      const prev = delivered.get(job.id);
+      delivered.set(job.id, { job, leasedAt: Date.now(), attempts: (prev ? prev.attempts : 0) + 1 });
+      return true;
+    }
   }
   return false;
 }
+const IDEMPOTENT = new Set(["GET", "HEAD", "OPTIONS", "PUT", "DELETE"]);
+function sweepLeases() {
+  const now = Date.now();
+  for (const [id, d] of delivered) {
+    if (!pending.has(id)) { delivered.delete(id); continue; }
+    if (now - d.leasedAt < LEASE_MS) continue;
+    if (IDEMPOTENT.has(d.job.method) && d.attempts < MAX_ATTEMPTS) {
+      delivered.delete(id);
+      jobsRedelivered += 1;
+      if (!deliver(d.job)) queue.unshift(d.job);
+    }
+    // Non-idempotent jobs are never auto-redelivered: the core may already
+    // have executed them. They resolve via /result or the public timeout.
+  }
+}
+setInterval(sweepLeases, 5000).unref();
+setInterval(() => { // prune idle rate buckets so the map cannot grow forever
+  const now = Date.now();
+  for (const [ip, b] of buckets)
+    if (b.concurrent === 0 && now - b.updatedAt > 600000) buckets.delete(ip);
+}, 60000).unref();
+
+function healthObj() {
+  const ago = lastClientAt ? Date.now() - lastClientAt : null;
+  return {
+    ok: true, service: "francobase-relay", version: VERSION,
+    queue: queue.length, pending: pending.size, waiters: waiters.length,
+    inflight: delivered.size,
+    client_alive: ago !== null && ago < CLIENT_ALIVE_MS,
+    last_client_ms_ago: ago,
+    cache: { hits: cacheHits, misses: cacheMisses, stale: cacheStale, entries: cache.size },
+    jobs: { done: jobsDone, timed_out: jobsTimedOut, redelivered: jobsRedelivered },
+    uptime_s: Math.round((Date.now() - startedAt) / 1000),
+  };
+}
 
 const server = http.createServer((req, res) => {
-  const u = new URL(req.url, "http://x");
+  let u;
+  try { u = new URL(req.url, "http://x"); }
+  catch (e) { return json(req, res, 400, { ok: false, error: "bad url" }); }
   const path = u.pathname;
 
-  if (req.method === "GET" && path === "/health") {
-    return json(res, 200, { ok: true, service: "francobase-relay", queue: queue.length, pending: pending.size });
+  if (req.method === "GET" && path === "/health") return json(req, res, 200, healthObj());
+  if (req.method === "GET" && path === "/health/deep") {
+    const h = healthObj();
+    return json(req, res, h.client_alive ? 200 : 503, h);
   }
   if (req.method === "GET" && path === "/") {
     const html = "<h1>FrancoBase Relay</h1><p>Public tunnel to the WantPrompt core.</p>" +
       "<p>Relay API: <a href=\"/functions/relay?action=health\">/functions/relay?action=health</a></p>" +
       "<p>Health: <a href=\"/health\">/health</a></p>";
-    res.writeHead(200, { "content-type": "text/html" });
-    return res.end(html);
+    return sendBuffer(req, res, 200, { "content-type": "text/html" }, Buffer.from(html));
   }
 
   // ---- VM leg: long-poll for work ----
   if (req.method === "GET" && path === "/poll") {
-    if (!authed(req)) return json(res, 401, { ok: false, error: "bad token" });
-    for (let i = waiters.length - 1; i >= 0; i--) {
-      if (waiters[i].res.destroyed || waiters[i].res.writableEnded) { clearTimeout(waiters[i].timer); waiters.splice(i, 1); }
+    if (!authed(req)) return json(req, res, 401, { ok: false, error: "bad token" });
+    lastClientAt = Date.now();
+    sweepLeases();
+    pruneWaiters();
+    const waiter = { res, gzip: acceptsGzip(req), timer: null };
+    if (queue.length > 0) {
+      const job = queue.shift();
+      if (sendJob(waiter, job)) {
+        const prev = delivered.get(job.id);
+        delivered.set(job.id, { job, leasedAt: Date.now(), attempts: (prev ? prev.attempts : 0) + 1 });
+        return;
+      }
+      queue.unshift(job); // send failed; fall through to waiting
     }
-    if (queue.length > 0) return json(res, 200, queue.shift());
-    const timer = setTimeout(() => {
-      const i = waiters.findIndex((w) => w.res === res);
+    waiter.timer = setTimeout(() => {
+      const i = waiters.indexOf(waiter);
       if (i >= 0) waiters.splice(i, 1);
       if (!res.writableEnded && !res.destroyed) { res.writeHead(204); res.end(); }
     }, POLL_HOLD_MS);
-    waiters.push({ res, timer });
-    // NOTE: do NOT use req.on("close") here — Node fires "close" on the
-    // request as soon as its (empty) body is read, which would kill the
-    // long-poll instantly. The 25s timer above is the only cleanup.
+    waiters.push(waiter);
+    // NOTE: no req.on("close") — Node fires it when the empty request body
+    // is read, which would kill the long-poll instantly.
     return;
   }
 
   // ---- VM leg: post a finished result ----
   if (req.method === "POST" && path === "/result") {
-    if (!authed(req)) return json(res, 401, { ok: false, error: "bad token" });
-    return readBody(req, MAX_BODY, (buf, tooBig) => {
-      if (tooBig || !buf) return json(res, 413, { ok: false, error: "result too large" });
+    if (!authed(req)) return json(req, res, 401, { ok: false, error: "bad token" });
+    lastClientAt = Date.now();
+    return readBody(req, MAX_RESULT_WIRE, (buf, tooBig) => {
+      if (tooBig || !buf) return json(req, res, 413, { ok: false, error: "result too large" });
+      let raw = buf;
+      if ((req.headers["content-encoding"] || "").includes("gzip")) {
+        try { raw = zlib.gunzipSync(buf, { maxOutputLength: MAX_RESULT_WIRE }); }
+        catch (e) { return json(req, res, 400, { ok: false, error: "bad gzip" }); }
+      }
       let r;
-      try { r = JSON.parse(buf.toString("utf8")); } catch (e) { return json(res, 400, { ok: false, error: "bad json" }); }
+      try { r = JSON.parse(raw.toString("utf8")); }
+      catch (e) { return json(req, res, 400, { ok: false, error: "bad json" }); }
+      if (!r || typeof r.id !== "string") return json(req, res, 400, { ok: false, error: "bad id" });
       const p = pending.get(r.id);
-      if (!p) return json(res, 404, { ok: false, error: "no such pending request" });
+      delivered.delete(r.id);
+      if (!p) return json(req, res, 404, { ok: false, error: "no such pending request" });
       clearTimeout(p.timer);
       pending.delete(r.id);
-      const body = Buffer.from(r.bodyB64 || "", "base64");
-      const headers = Object.assign({}, r.headers || {});
-      delete headers["content-length"];
-      delete headers["connection"];
-      delete headers["transfer-encoding"];
-      headers["content-length"] = String(body.length);
-      if (!p.res.writableEnded && !p.res.destroyed) { p.res.writeHead(r.status || 200, headers); p.res.end(body); }
-      return json(res, 200, { ok: true });
+      jobsDone += 1;
+      const status = Number.isInteger(r.status) && r.status >= 100 && r.status <= 599 ? r.status : 200;
+      let body = Buffer.from(typeof r.bodyB64 === "string" ? r.bodyB64 : "", "base64");
+      const headers = sanitizeHeaders(r.headers);
+      // Normalize gzip bodies (v3 client flag or core's own encoding) to
+      // decoded bytes so caching and re-compression stay correct.
+      if ((r.bodyGzip || headers["content-encoding"] === "gzip") && body.length > 0) {
+        try {
+          body = zlib.gunzipSync(body, { maxOutputLength: 64 * 1024 * 1024 });
+          if (headers["content-encoding"] === "gzip") delete headers["content-encoding"];
+        } catch (e) { /* keep raw bytes + original encoding header */ }
+      }
+      if (p.cacheKey && p.cacheRule) cachePut(p.cacheKey, p.cacheRule, status, headers, body);
+      const extra = p.cacheKey ? { "x-relay-cache": "MISS" } : undefined;
+      // Answer with the original public request's encoding preferences.
+      sendBuffer(p.req, p.res, status, headers, body, extra);
+      return json(req, res, 200, { ok: true });
     });
   }
 
-  // ---- Public leg: queue the request, wait for the VM ----
-  if (queue.length >= MAX_QUEUE) return json(res, 503, { ok: false, error: "relay busy" });
+  // ---- Public leg ----
+  const ip = clientIp(req);
+  if (!rateOk(ip)) return json(req, res, 429, { ok: false, error: "rate limited" }, { "retry-after": "10" });
+  const bucket = buckets.get(ip);
+  if (bucket.concurrent >= MAX_CONCURRENT_PER_IP)
+    return json(req, res, 429, { ok: false, error: "too many concurrent requests" }, { "retry-after": "5" });
+
+  const rule = cacheRule(req, u);
+  const key = rule ? req.method + " " + req.url : null;
+  let staleEntry = null;
+  if (rule) {
+    const hit = cacheGet(key, rule);
+    if (hit && !hit.stale) {
+      cacheHits += 1;
+      return sendBuffer(req, res, hit.entry.status, hit.entry.headers, hit.entry.body,
+        { "x-relay-cache": "HIT", age: String(Math.floor(hit.age / 1000)) });
+    }
+    if (hit) staleEntry = hit;
+    cacheMisses += 1;
+    // Client known-dead: serve stale now instead of a 45s timeout first.
+    if (staleEntry && (!lastClientAt || Date.now() - lastClientAt >= CLIENT_ALIVE_MS)) {
+      cacheStale += 1;
+      return sendBuffer(req, res, staleEntry.entry.status, staleEntry.entry.headers, staleEntry.entry.body,
+        { "x-relay-cache": "STALE", age: String(Math.floor(staleEntry.age / 1000)) });
+    }
+  }
+
+  if (queue.length >= MAX_QUEUE || pending.size >= MAX_PENDING) {
+    if (staleEntry) {
+      cacheStale += 1;
+      return sendBuffer(req, res, staleEntry.entry.status, staleEntry.entry.headers, staleEntry.entry.body,
+        { "x-relay-cache": "STALE", age: String(Math.floor(staleEntry.age / 1000)) });
+    }
+    return json(req, res, 503, { ok: false, error: "relay busy" }, { "retry-after": "5" });
+  }
+
+  bucket.concurrent += 1;
+  let released = false;
+  const release = () => { if (!released) { released = true; bucket.concurrent = Math.max(0, bucket.concurrent - 1); } };
+  res.on("finish", release);
+  res.on("close", release);
+
   return readBody(req, MAX_BODY, (buf, tooBig) => {
-    if (tooBig || !buf) return json(res, 413, { ok: false, error: "body too large" });
+    if (tooBig || !buf) return json(req, res, 413, { ok: false, error: "body too large" });
     const headers = {};
     for (const [k, v] of Object.entries(req.headers)) {
-      if (["host", "connection", "content-length", "transfer-encoding"].includes(k)) continue;
+      if (HOP_HEADERS.has(k)) continue;
       headers[k] = v;
     }
+    headers["x-forwarded-for"] = ip;
+    headers["x-forwarded-proto"] = "https";
     const job = {
-      id: rid(),
-      method: req.method,
-      path: req.url, // includes query string, forwarded verbatim to the core
-      headers,
-      bodyB64: buf.toString("base64"),
+      id: rid(), method: req.method, path: req.url,
+      headers, bodyB64: buf.toString("base64"),
     };
-    if (deliver(job)) {
-      // A poller took it immediately; still register the pending waiter.
-    } else {
-      queue.push(job);
-    }
     const timer = setTimeout(() => {
       pending.delete(job.id);
-      if (!res.writableEnded) json(res, 504, { ok: false, error: "relay timeout — VM client offline or slow" });
+      delivered.delete(job.id);
       const qi = queue.findIndex((j) => j.id === job.id);
       if (qi >= 0) queue.splice(qi, 1);
+      jobsTimedOut += 1;
+      if (staleEntry && !res.writableEnded) {
+        cacheStale += 1;
+        return sendBuffer(req, res, staleEntry.entry.status, staleEntry.entry.headers, staleEntry.entry.body,
+          { "x-relay-cache": "STALE", age: String(Math.floor(staleEntry.age / 1000)) });
+      }
+      json(req, res, 504, { ok: false, error: "relay timeout — VM client offline or slow" });
     }, PUBLIC_WAIT_MS);
-    pending.set(job.id, { res, timer });
-    // NOTE: no req.on("close") here either — "close" fires on request
-    // completion, not on client disconnect. The 30s timer is the cleanup.
+    pending.set(job.id, { req, res, timer, cacheKey: key, cacheRule: rule });
+    if (!deliver(job)) queue.push(job);
   });
 });
 
+server.headersTimeout = 15000;
+server.requestTimeout = 120000;
+server.keepAliveTimeout = 5000;
+server.maxRequestsPerSocket = 1000;
+
 server.listen(PORT, () => {
-  console.log("francobase-relay listening on " + PORT + " (token " + (TOKEN ? "set" : "MISSING") + ")");
+  console.log("francobase-relay v" + VERSION + " listening on " + PORT +
+    " (token " + (TOKEN ? "set" : "MISSING — VM leg fail-closed") + ")");
 });
