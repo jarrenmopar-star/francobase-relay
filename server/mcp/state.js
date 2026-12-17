@@ -1,0 +1,36 @@
+'use strict';
+// Durable state for hosted MCP: Neon Postgres over its HTTP SQL API when
+// NEON_DIRECT_URL is set; otherwise local files (VM fallback behavior).
+// Docs: pro-keys {keys:[...]}, bounty [...], attest-seed {seed:hex}
+const fs = require('fs');
+const path = require('path');
+const CONN = process.env.NEON_DIRECT_URL || '';
+const cache = {};
+let ready = false;
+async function sql(query, params) {
+  const host = new URL(CONN).hostname;
+  const r = await fetch(`https://${host}/sql`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Neon-Connection-String': CONN },
+    body: JSON.stringify({ query, params: params || [] }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!r.ok) throw new Error('neon sql ' + r.status);
+  return r.json();
+}
+async function init() {
+  if (!CONN) { ready = true; return 'file'; }
+  await sql('CREATE TABLE IF NOT EXISTS wp_mcp_state (k text PRIMARY KEY, v jsonb NOT NULL, updated_at timestamptz DEFAULT now())');
+  const out = await sql('SELECT k, v FROM wp_mcp_state');
+  for (const row of out.rows || []) cache[row.k] = row.v;
+  ready = true;
+  return 'neon';
+}
+function get(k, fallback) { return k in cache ? cache[k] : fallback; }
+function set(k, v) {
+  cache[k] = v;
+  if (!CONN) return;
+  sql('INSERT INTO wp_mcp_state(k,v,updated_at) VALUES($1,$2::jsonb,now()) ON CONFLICT(k) DO UPDATE SET v=$2::jsonb, updated_at=now()',
+    [k, JSON.stringify(v)]).catch(e => console.error('state persist failed', k, e.message));
+}
+module.exports = { init, get, set, hosted: !!CONN, get ready() { return ready; } };

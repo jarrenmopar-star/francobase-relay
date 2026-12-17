@@ -23,11 +23,24 @@ const http = require("http");
 const crypto = require("crypto");
 const zlib = require("zlib");
 
-const VERSION = "3.1.0";
+const VERSION = "3.3.0";
 const PORT = Number(process.env.PORT || 8899);
 const TOKEN = process.env.RELAY_TOKEN || "";
 const POLL_HOLD_MS = Number(process.env.RELAY_POLL_HOLD_MS || 50000);
 const PUBLIC_WAIT_MS = Number(process.env.RELAY_PUBLIC_WAIT_MS || 45000);
+// Hosted MCP termination: /mcp* edge-proxied to a hosted service when set,
+// mailbox remains the fallback on any upstream error.
+const MCP_UPSTREAM = (process.env.MCP_UPSTREAM || "").replace(/\/$/, "");
+// Embedded hosted MCP termination: /mcp* answered in-process by the bundled
+// WantPrompt MCP handler, so no second Render service (and no card-on-file
+// step) is needed. Kill switch: MCP_EMBED=0 reverts /mcp* to the mailbox.
+// State persists in Neon when NEON_DIRECT_URL is set on this service;
+// without it Pro keys/attestation seed are ephemeral across restarts.
+let mcpEmbed = null, mcpStateMode = "off";
+if (process.env.MCP_EMBED !== "0") {
+  try { mcpEmbed = require("./mcp/server.js"); mcpStateMode = "starting"; }
+  catch (e) { console.error("mcp embed load failed, mailbox fallback:", e.message); }
+}
 const MAX_BODY = 25 * 1024 * 1024;        // public request body cap
 const MAX_RESULT_WIRE = 40 * 1024 * 1024; // /result JSON (20 MB body, b64+gzip)
 const MAX_QUEUE = 100;
@@ -244,6 +257,7 @@ function healthObj() {
     last_client_ms_ago: ago,
     cache: { hits: cacheHits, misses: cacheMisses, stale: cacheStale, entries: cache.size },
     jobs: { done: jobsDone, timed_out: jobsTimedOut, redelivered: jobsRedelivered },
+    mcp_embed: mcpEmbed ? { prompts: mcpEmbed.prompts, tools: mcpEmbed.tools, state: mcpStateMode } : null,
     uptime_s: Math.round((Date.now() - startedAt) / 1000),
   };
 }
@@ -367,6 +381,17 @@ const server = http.createServer((req, res) => {
   if (bucket.concurrent >= MAX_CONCURRENT_PER_IP)
     return json(req, res, 429, { ok: false, error: "too many concurrent requests" }, { "retry-after": "5" });
 
+  if (mcpEmbed && (mcpStateMode === "neon" || mcpStateMode === "file") && (path === "/mcp" || path.startsWith("/mcp/"))) {
+    try { return mcpEmbed.handler(req, res); }
+    catch (e) {
+      console.error("mcp embed handler error:", e.message);
+      if (!res.headersSent && !res.writableEnded)
+        return json(req, res, 500, { ok: false, error: "mcp embed error" });
+      try { res.destroy(); } catch (_) {}
+      return;
+    }
+  }
+
   const rule = cacheRule(req, u);
   const key = rule ? req.method + " " + req.url : null;
   let staleEntry = null;
@@ -391,7 +416,8 @@ const server = http.createServer((req, res) => {
   const clientDead = waiters.length === 0 &&
     (!lastClientAt || Date.now() - lastClientAt >= CLIENT_ALIVE_MS) &&
     Date.now() - startedAt > Number(process.env.RELAY_DEAD_GRACE_MS || 60000);
-  if (clientDead && !staleEntry)
+  const upstreamRoutable = MCP_UPSTREAM && (u.pathname === "/mcp" || u.pathname.startsWith("/mcp/"));
+  if (clientDead && !staleEntry && !upstreamRoutable)
     return json(req, res, 503, { ok: false, error: "relay offline — VM client not connected" },
       { "retry-after": "10" });
 
@@ -443,6 +469,19 @@ const server = http.createServer((req, res) => {
       }
       return json(req, res, 413, { ok: false, error: "body too large" });
     }
+    const answerAll = (status, headers, body) => {
+      if (key && rule) cachePut(key, rule, status, headers, body);
+      sendBuffer(req, res, status, headers, body, key ? { "x-relay-cache": "MISS" } : undefined);
+      if (key && inflightCache.has(key)) {
+        const group = inflightCache.get(key);
+        inflightCache.delete(key);
+        for (const w of group.waiters) {
+          clearTimeout(w.timer);
+          sendBuffer(w.req, w.res, status, headers, body, { "x-relay-cache": "COALESCED" });
+        }
+      }
+    };
+    const queueMailbox = () => {
     const headers = {};
     for (const [k, v] of Object.entries(req.headers)) {
       if (HOP_HEADERS.has(k)) continue;
@@ -484,6 +523,30 @@ const server = http.createServer((req, res) => {
     }, PUBLIC_WAIT_MS);
     pending.set(job.id, { req, res, timer, cacheKey: key, cacheRule: rule });
     if (!deliver(job)) queue.push(job);
+    };
+    if (upstreamRoutable) {
+      const fwdHeaders = {};
+      for (const h of ["content-type", "authorization", "accept", "x-api-key",
+                       "mcp-session-id", "mcp-protocol-version", "user-agent"])
+        if (req.headers[h]) fwdHeaders[h] = req.headers[h];
+      if (!["GET", "HEAD"].includes(req.method)) fwdHeaders["content-length"] = buf.length;
+      const target = new URL(MCP_UPSTREAM + req.url);
+      const lib = target.protocol === "https:" ? require("https") : require("http");
+      const upReq = lib.request(target, { method: req.method, headers: fwdHeaders, timeout: 30000 }, (up) => {
+        const chunks = [];
+        up.on("data", c => chunks.push(c));
+        up.on("end", () => {
+          jobsDone += 1;
+          answerAll(up.statusCode, sanitizeHeaders(up.headers), Buffer.concat(chunks));
+        });
+      });
+      upReq.on("timeout", () => upReq.destroy(new Error("upstream timeout")));
+      upReq.on("error", () => queueMailbox());
+      if (!["GET", "HEAD"].includes(req.method)) upReq.write(buf);
+      upReq.end();
+      return;
+    }
+    queueMailbox();
   });
 });
 
@@ -492,6 +555,9 @@ server.requestTimeout = 120000;
 server.keepAliveTimeout = 5000;
 server.maxRequestsPerSocket = 1000;
 
+if (mcpEmbed) mcpEmbed.init()
+  .then((mode) => { mcpStateMode = mode; console.log("mcp embed ready, state=" + mode); })
+  .catch((e) => { mcpStateMode = "failed"; console.error("mcp embed init failed, mailbox fallback:", e.message); });
 server.listen(PORT, () => {
   console.log("francobase-relay v" + VERSION + " listening on " + PORT +
     " (token " + (TOKEN ? "set" : "MISSING — VM leg fail-closed") + ")");

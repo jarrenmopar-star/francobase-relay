@@ -1,5 +1,5 @@
 {
-  "description": "Public mailbox relay for the FrancoBase core (WantPrompt relay tunnel)",
+  "description": "Public mailbox relay for the FrancoBase core + embedded WantPrompt MCP termination (/mcp*)",
   "engines": {
     "node": ">=18"
   },
@@ -8,5 +8,5 @@
   "scripts": {
     "start": "node index.js"
   },
-  "version": "3.1.0"
+  "version": "3.3.0"
 }
