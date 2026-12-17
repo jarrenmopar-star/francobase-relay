@@ -23,7 +23,7 @@ const http = require("http");
 const crypto = require("crypto");
 const zlib = require("zlib");
 
-const VERSION = "3.0.1";
+const VERSION = "3.1.0";
 const PORT = Number(process.env.PORT || 8899);
 const TOKEN = process.env.RELAY_TOKEN || "";
 const POLL_HOLD_MS = Number(process.env.RELAY_POLL_HOLD_MS || 50000);
@@ -39,14 +39,15 @@ const MAX_ATTEMPTS = 2;
 const RATE_PER_MIN = 3000; // above MCP Pro 1200/min so relay never throttles a paying key first                 // per public IP
 const RATE_BURST = 600;
 const MAX_CONCURRENT_PER_IP = 128;
-const CLIENT_ALIVE_MS = Number(process.env.RELAY_CLIENT_ALIVE_MS || 35000);
+const CLIENT_ALIVE_MS = Number(process.env.RELAY_CLIENT_ALIVE_MS || 65000);
 
 const queue = [];              // jobs waiting for a VM poller
 const pending = new Map();     // jobId -> {res, timer, cacheKey, cacheRule, reqHeaders, method, ip}
 const delivered = new Map();   // jobId -> {job, leasedAt, attempts}
 const waiters = [];            // poll responses waiting for a job
 const cache = new Map();       // key -> {status, headers, body, storedAt, ttlMs, staleMs}
-const buckets = new Map();     // ip -> {tokens, updatedAt, concurrent}
+const buckets = new Map();
+const inflightCache = new Map(); // cacheKey -> {waiters:[{req,res,timer}], staleEntry}     // ip -> {tokens, updatedAt, concurrent}
 let lastClientAt = 0;
 let cacheHits = 0, cacheMisses = 0, cacheStale = 0;
 let jobsDone = 0, jobsTimedOut = 0, jobsRedelivered = 0;
@@ -239,7 +240,7 @@ function healthObj() {
     ok: true, service: "francobase-relay", version: VERSION,
     queue: queue.length, pending: pending.size, waiters: waiters.length,
     inflight: delivered.size,
-    client_alive: ago !== null && ago < CLIENT_ALIVE_MS,
+    client_alive: waiters.length > 0 || (ago !== null && ago < CLIENT_ALIVE_MS),
     last_client_ms_ago: ago,
     cache: { hits: cacheHits, misses: cacheMisses, stale: cacheStale, entries: cache.size },
     jobs: { done: jobsDone, timed_out: jobsTimedOut, redelivered: jobsRedelivered },
@@ -334,11 +335,32 @@ const server = http.createServer((req, res) => {
       const extra = p.cacheKey ? { "x-relay-cache": "MISS" } : undefined;
       // Answer with the original public request's encoding preferences.
       sendBuffer(p.req, p.res, status, headers, body, extra);
+      if (p.cacheKey && inflightCache.has(p.cacheKey)) {
+        const group = inflightCache.get(p.cacheKey);
+        inflightCache.delete(p.cacheKey);
+        for (const w of group.waiters) {
+          clearTimeout(w.timer);
+          sendBuffer(w.req, w.res, status, headers, body, { "x-relay-cache": "COALESCED" });
+        }
+      }
       return json(req, res, 200, { ok: true });
     });
   }
 
   // ---- Public leg ----
+  // CORS preflight answered at edge: browsers were paying a full mailbox
+  // round trip (or failing) before every JSON POST.
+  if (req.method === "OPTIONS" && req.headers.origin &&
+      req.headers["access-control-request-method"]) {
+    return sendBuffer(req, res, 204, {
+      "access-control-allow-origin": "*",
+      "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
+      "access-control-allow-headers": req.headers["access-control-request-headers"] ||
+        "authorization, content-type, x-api-key, mcp-session-id, mcp-protocol-version",
+      "access-control-max-age": "86400",
+      "vary": "origin, access-control-request-headers",
+    }, Buffer.alloc(0));
+  }
   const ip = clientIp(req);
   if (!rateOk(ip)) return json(req, res, 429, { ok: false, error: "rate limited" }, { "retry-after": "10" });
   const bucket = buckets.get(ip);
@@ -365,6 +387,14 @@ const server = http.createServer((req, res) => {
     }
   }
 
+  // Client known-dead: fail fast with 503 instead of hanging 45s.
+  const clientDead = waiters.length === 0 &&
+    (!lastClientAt || Date.now() - lastClientAt >= CLIENT_ALIVE_MS) &&
+    Date.now() - startedAt > Number(process.env.RELAY_DEAD_GRACE_MS || 60000);
+  if (clientDead && !staleEntry)
+    return json(req, res, 503, { ok: false, error: "relay offline — VM client not connected" },
+      { "retry-after": "10" });
+
   if (queue.length >= MAX_QUEUE || pending.size >= MAX_PENDING) {
     if (staleEntry) {
       cacheStale += 1;
@@ -380,8 +410,39 @@ const server = http.createServer((req, res) => {
   res.on("finish", release);
   res.on("close", release);
 
+  // Request coalescing: simultaneous misses for one cacheable GET share a
+  // single mailbox job instead of stampeding the tunnel.
+  if (key && inflightCache.has(key)) {
+    const group = inflightCache.get(key);
+    const waiter = { req, res, timer: null };
+    waiter.timer = setTimeout(() => {
+      const i = group.waiters.indexOf(waiter);
+      if (i >= 0) group.waiters.splice(i, 1);
+      if (group.staleEntry && !res.writableEnded) {
+        cacheStale += 1;
+        return sendBuffer(req, res, group.staleEntry.entry.status,
+          group.staleEntry.entry.headers, group.staleEntry.entry.body,
+          { "x-relay-cache": "STALE" });
+      }
+      json(req, res, 504, { ok: false, error: "relay timeout — VM client offline or slow" });
+    }, PUBLIC_WAIT_MS);
+    group.waiters.push(waiter);
+    return;
+  }
+
+  if (key) inflightCache.set(key, { waiters: [], staleEntry });
   return readBody(req, MAX_BODY, (buf, tooBig) => {
-    if (tooBig || !buf) return json(req, res, 413, { ok: false, error: "body too large" });
+    if (tooBig || !buf) {
+      if (key && inflightCache.has(key)) {
+        const group = inflightCache.get(key);
+        inflightCache.delete(key);
+        for (const w of group.waiters) {
+          clearTimeout(w.timer);
+          json(w.req, w.res, 502, { ok: false, error: "relay upstream error" });
+        }
+      }
+      return json(req, res, 413, { ok: false, error: "body too large" });
+    }
     const headers = {};
     for (const [k, v] of Object.entries(req.headers)) {
       if (HOP_HEADERS.has(k)) continue;
@@ -399,6 +460,21 @@ const server = http.createServer((req, res) => {
       const qi = queue.findIndex((j) => j.id === job.id);
       if (qi >= 0) queue.splice(qi, 1);
       jobsTimedOut += 1;
+      if (key && inflightCache.has(key)) {
+        const group = inflightCache.get(key);
+        inflightCache.delete(key);
+        for (const w of group.waiters) {
+          clearTimeout(w.timer);
+          if (group.staleEntry && !w.res.writableEnded) {
+            cacheStale += 1;
+            sendBuffer(w.req, w.res, group.staleEntry.entry.status,
+              group.staleEntry.entry.headers, group.staleEntry.entry.body,
+              { "x-relay-cache": "STALE" });
+          } else {
+            json(w.req, w.res, 504, { ok: false, error: "relay timeout — VM client offline or slow" });
+          }
+        }
+      }
       if (staleEntry && !res.writableEnded) {
         cacheStale += 1;
         return sendBuffer(req, res, staleEntry.entry.status, staleEntry.entry.headers, staleEntry.entry.body,
