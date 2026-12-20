@@ -394,7 +394,7 @@ const server = http.createServer((req, res) => {
       let toolName = "";
       try { const m = JSON.parse(buf.toString("utf8")); const one = Array.isArray(m) ? m[0] : m;
         if (one && one.method === "tools/call") toolName = (one.params && one.params.name) || ""; } catch (e) {}
-      const CRUD = ["create_prompt","get_my_prompt","list_my_prompts","update_prompt","delete_prompt","prompt_history","rollback_prompt","evaluate_prompt_to_version"];
+      const CRUD = ["create_prompt","get_my_prompt","list_my_prompts","update_prompt","delete_prompt","prompt_history","rollback_prompt","evaluate_prompt_to_version","ci_gate_prompt","ab_route_prompt","agent_config"];
       if (CRUD.includes(toolName)) { req._buf = buf; /* fall through to mailbox below via re-dispatch */
         return mailboxDispatch(req, res, u, ip, bucket, path); }
       const { Readable } = require("stream");
