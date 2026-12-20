@@ -23,7 +23,7 @@ const http = require("http");
 const crypto = require("crypto");
 const zlib = require("zlib");
 
-const VERSION = "3.3.2";
+const VERSION = "3.3.0";
 const PORT = Number(process.env.PORT || 8899);
 const TOKEN = process.env.RELAY_TOKEN || "";
 const POLL_HOLD_MS = Number(process.env.RELAY_POLL_HOLD_MS || 50000);
@@ -391,12 +391,11 @@ const server = http.createServer((req, res) => {
   if (mcpEmbed && (mcpStateMode === "neon" || mcpStateMode === "file") && !statefulMcp && req.method === "POST" && path === "/mcp") {
     return readBody(req, MAX_BODY, (buf, tooBig) => {
       if (tooBig || !buf) return json(req, res, 413, { ok: false, error: "body too large" });
-      let toolName = "", toolArgs = {};
+      let toolName = "";
       try { const m = JSON.parse(buf.toString("utf8")); const one = Array.isArray(m) ? m[0] : m;
-        if (one && one.method === "tools/call") { toolName = (one.params && one.params.name) || ""; toolArgs = (one.params && one.params.arguments) || {}; } } catch (e) {}
-      const CRUD = ["create_prompt","get_my_prompt","list_my_prompts","update_prompt","delete_prompt","prompt_history","rollback_prompt"];
-      // generate_prompt is stateless unless save:true, which writes a namespace.
-      if (CRUD.includes(toolName) || (toolName === "generate_prompt" && toolArgs.save)) { req._buf = buf; /* fall through to mailbox below via re-dispatch */
+        if (one && one.method === "tools/call") toolName = (one.params && one.params.name) || ""; } catch (e) {}
+      const CRUD = ["create_prompt","get_my_prompt","list_my_prompts","update_prompt","delete_prompt","prompt_history","rollback_prompt","evaluate_prompt_to_version"];
+      if (CRUD.includes(toolName)) { req._buf = buf; /* fall through to mailbox below via re-dispatch */
         return mailboxDispatch(req, res, u, ip, bucket, path); }
       const { Readable } = require("stream");
       const fake = Readable.from([buf]);

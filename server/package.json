@@ -8,5 +8,5 @@
   "scripts": {
     "start": "node index.js"
   },
-  "version": "3.3.2"
+  "version": "3.3.1"
 }
