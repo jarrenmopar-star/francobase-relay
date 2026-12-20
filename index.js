@@ -1,0 +1,592 @@
+// francobase-relay v3 — public mailbox relay for the FrancoBase core.
+// Node stdlib only. No dependencies.
+//
+// Why a mailbox: the VM cannot host Cloudflare Tunnel (egress proxy MITMs
+// TLS and breaks HTTP/2 + Go ClientHellos; direct egress is intercepted;
+// QUIC/UDP blocked). So: public request -> this Render service -> queued
+// job -> VM client long-polls /poll (plain HTTPS/1.1, proxy-safe) ->
+// forwards to local core -> POSTs /result -> public request answered.
+//
+// v3 (2026-12-16) vs v2:
+//  - Parallel: many VM pollers at once (v2 client was strictly serial, so
+//    one slow job head-of-line blocked health + every MCP call).
+//  - Edge cache for safe public GETs (server-card, health, trends, ...)
+//    with stale-if-error, so repeat reads never enter the mailbox.
+//  - gzip on both VM legs + public leg; header fidelity preserved.
+//  - Lease/redelivery for idempotent methods, result retry tolerance,
+//    heartbeat-aware health, per-IP rate + concurrency limits, pending cap.
+//  - Fail-closed VM auth, header-only token, constant-time compare.
+// Backward compatible: a v2 client (plain JSON, header token) still works,
+// and a v3 client works against a v2 server (it just gets no cache/gzip).
+"use strict";
+const http = require("http");
+const crypto = require("crypto");
+const zlib = require("zlib");
+
+const VERSION = "3.3.0";
+const PORT = Number(process.env.PORT || 8899);
+const TOKEN = process.env.RELAY_TOKEN || "";
+const POLL_HOLD_MS = Number(process.env.RELAY_POLL_HOLD_MS || 50000);
+const PUBLIC_WAIT_MS = Number(process.env.RELAY_PUBLIC_WAIT_MS || 45000);
+// Hosted MCP termination: /mcp* edge-proxied to a hosted service when set,
+// mailbox remains the fallback on any upstream error.
+const MCP_UPSTREAM = (process.env.MCP_UPSTREAM || "").replace(/\/$/, "");
+// Embedded hosted MCP termination: /mcp* answered in-process by the bundled
+// WantPrompt MCP handler, so no second Render service (and no card-on-file
+// step) is needed. Kill switch: MCP_EMBED=0 reverts /mcp* to the mailbox.
+// State persists in Neon when NEON_DIRECT_URL is set on this service;
+// without it Pro keys/attestation seed are ephemeral across restarts.
+let mcpEmbed = null, mcpStateMode = "off";
+if (process.env.MCP_EMBED !== "0") {
+  try { mcpEmbed = require("./mcp/server.js"); mcpStateMode = "starting"; }
+  catch (e) { console.error("mcp embed load failed, mailbox fallback:", e.message); }
+}
+const MAX_BODY = 25 * 1024 * 1024;        // public request body cap
+const MAX_RESULT_WIRE = 40 * 1024 * 1024; // /result JSON (20 MB body, b64+gzip)
+const MAX_QUEUE = 100;
+const MAX_PENDING = 256;
+const MAX_CACHE_ENTRIES = 128;
+const MAX_CACHE_BODY = 512 * 1024;
+const LEASE_MS = Number(process.env.RELAY_LEASE_MS || 35000);                   // idempotent job redelivery lease
+const MAX_ATTEMPTS = 2;
+const RATE_PER_MIN = 3000; // above MCP Pro 1200/min so relay never throttles a paying key first                 // per public IP
+const RATE_BURST = 600;
+const MAX_CONCURRENT_PER_IP = 128;
+const CLIENT_ALIVE_MS = Number(process.env.RELAY_CLIENT_ALIVE_MS || 65000);
+
+const queue = [];              // jobs waiting for a VM poller
+const pending = new Map();     // jobId -> {res, timer, cacheKey, cacheRule, reqHeaders, method, ip}
+const delivered = new Map();   // jobId -> {job, leasedAt, attempts}
+const waiters = [];            // poll responses waiting for a job
+const cache = new Map();       // key -> {status, headers, body, storedAt, ttlMs, staleMs}
+const buckets = new Map();
+const inflightCache = new Map(); // cacheKey -> {waiters:[{req,res,timer}], staleEntry}     // ip -> {tokens, updatedAt, concurrent}
+let lastClientAt = 0;
+let cacheHits = 0, cacheMisses = 0, cacheStale = 0;
+let jobsDone = 0, jobsTimedOut = 0, jobsRedelivered = 0;
+const startedAt = Date.now();
+
+function rid() { return "job_" + crypto.randomUUID(); }
+
+function authed(req) {
+  if (!TOKEN) return false; // fail closed (v2 failed open in dev mode)
+  const h = req.headers["x-relay-token"];
+  if (typeof h !== "string" || h.length !== TOKEN.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(h), Buffer.from(TOKEN));
+}
+
+function clientIp(req) {
+  const xff = req.headers["x-forwarded-for"];
+  if (typeof xff === "string" && xff.trim()) { const parts = xff.split(","); return parts[parts.length - 1].trim(); } // rightmost = trusted proxy entry
+  return req.socket.remoteAddress || "unknown";
+}
+
+function rateOk(ip) {
+  const now = Date.now();
+  let b = buckets.get(ip);
+  if (!b) { b = { tokens: RATE_BURST, updatedAt: now, concurrent: 0 }; buckets.set(ip, b); }
+  const refill = ((now - b.updatedAt) / 60000) * RATE_PER_MIN;
+  b.tokens = Math.min(RATE_BURST, b.tokens + refill);
+  b.updatedAt = now;
+  if (b.tokens < 1) return false;
+  b.tokens -= 1;
+  return true;
+}
+
+function readBody(req, cap, cb) {
+  if (req._buf) return cb(req._buf, false);
+  const chunks = [];
+  let size = 0, done = false;
+  const timer = setTimeout(() => { finish(null, true); req.destroy(); }, 60000);
+  const finish = (buf, tooBig) => {
+    if (!done) { done = true; clearTimeout(timer); cb(buf, tooBig); }
+  };
+  req.on("data", (c) => {
+    size += c.length;
+    if (size > cap) { finish(null, true); req.destroy(); return; }
+    chunks.push(c);
+  });
+  req.on("end", () => finish(Buffer.concat(chunks), false));
+  req.on("error", () => finish(null, true));
+  req.on("aborted", () => finish(null, true));
+}
+
+const HOP_HEADERS = new Set([
+  "connection", "keep-alive", "proxy-connection", "te", "trailer",
+  "transfer-encoding", "upgrade", "content-length", "host",
+]);
+function sanitizeHeaders(headers) {
+  const out = {};
+  for (const [k, v] of Object.entries(headers || {})) {
+    const key = String(k).toLowerCase();
+    if (HOP_HEADERS.has(key)) continue;
+    if (!/^[a-z0-9!#$%&'*+.^_`|~-]+$/.test(key)) continue;
+    const val = Array.isArray(v) ? v.join(", ") : String(v);
+    if (/[\r\n]/.test(val) || val.length > 8192) continue;
+    out[key] = val;
+  }
+  return out;
+}
+
+function acceptsGzip(req) {
+  const ae = req.headers["accept-encoding"];
+  return typeof ae === "string" && /\bgzip\b/.test(ae);
+}
+const COMPRESSIBLE = /^(text\/|application\/(json|javascript|xml|xhtml)|image\/svg)/;
+
+function sendBuffer(req, res, status, headers, body, extra) {
+  if (res.writableEnded || res.destroyed) return;
+  const h = Object.assign({}, headers, extra || {});
+  let payload = body;
+  if (req.method !== "HEAD" && body.length > 1024 && !h["content-encoding"] &&
+      COMPRESSIBLE.test(h["content-type"] || "") && acceptsGzip(req)) {
+    payload = zlib.gzipSync(body, { level: 6 });
+    h["content-encoding"] = "gzip";
+    h["vary"] = "accept-encoding";
+  }
+  h["content-length"] = String(req.method === "HEAD" ? body.length : payload.length);
+  try {
+    res.writeHead(status, h);
+    res.end(req.method === "HEAD" ? undefined : payload);
+  } catch (e) { try { res.destroy(); } catch (_) {} }
+}
+function json(req, res, status, obj, extra) {
+  sendBuffer(req, res, status,
+    { "content-type": "application/json", "cache-control": "no-store" },
+    Buffer.from(JSON.stringify(obj)), extra);
+}
+
+// ---- Edge cache rules: only safe, public, unauthenticated GETs ----
+function cacheRule(req, u) {
+  if (req.method !== "GET" && req.method !== "HEAD") return null;
+  if (req.headers.authorization || req.headers.cookie ||
+      req.headers["x-api-key"] || req.headers["x-relay-token"]) return null;
+  const p = u.pathname;
+  if (p === "/mcp/server-card") return { ttlMs: 300000, staleMs: 3600000 };
+  if (p === "/mcp/health" || p === "/functions/relay" && u.searchParams.get("action") === "health" && [...u.searchParams.keys()].length === 1)
+    return { ttlMs: 15000, staleMs: 120000 };
+  if (p === "/mcp/api/v1/trends" || p === "/mcp/api/v1/trends/all")
+    return { ttlMs: 60000, staleMs: 600000 };
+  if (p === "/mcp/api/v1/skills" || p === "/mcp/api/v1/x402" ||
+      p === "/mcp/api/v1/attestation/public-key" || p === "/mcp/api/v1/bounty/stats" ||
+      p.startsWith("/.well-known/") || p.startsWith("/mcp/.well-known/"))
+    return { ttlMs: 120000, staleMs: 3600000 };
+  return null;
+}
+function cacheGet(key, rule) {
+  const e = cache.get(key);
+  if (!e) return null;
+  const age = Date.now() - e.storedAt;
+  if (age <= rule.ttlMs) return { entry: e, age, stale: false };
+  if (age <= rule.ttlMs + rule.staleMs) return { entry: e, age, stale: true };
+  cache.delete(key);
+  return null;
+}
+function cachePut(key, rule, status, headers, body) {
+  if (status !== 200 || body.length > MAX_CACHE_BODY) return;
+  if (headers["set-cookie"] || /no-store|private/.test(headers["cache-control"] || "")) return;
+  if (cache.size >= MAX_CACHE_ENTRIES && !cache.has(key)) {
+    cache.delete(cache.keys().next().value); // evict oldest
+  }
+  const h = Object.assign({}, headers);
+  delete h["content-encoding"]; // body is stored decoded
+  cache.set(key, { status, headers: h, body, storedAt: Date.now() });
+}
+
+// ---- Job delivery with leases ----
+function pruneWaiters() {
+  for (let i = waiters.length - 1; i >= 0; i--) {
+    if (waiters[i].res.destroyed || waiters[i].res.writableEnded) {
+      clearTimeout(waiters[i].timer); waiters.splice(i, 1);
+    }
+  }
+}
+function sendJob(waiter, job) {
+  const payload = Buffer.from(JSON.stringify(job));
+  const headers = { "content-type": "application/json", "cache-control": "no-store" };
+  let body = payload;
+  if (waiter.gzip && payload.length > 4096) {
+    body = zlib.gzipSync(payload, { level: 6 });
+    headers["content-encoding"] = "gzip";
+  }
+  headers["content-length"] = String(body.length);
+  try { waiter.res.writeHead(200, headers); waiter.res.end(body); return true; }
+  catch (e) { return false; }
+}
+function deliver(job) {
+  pruneWaiters();
+  while (waiters.length > 0) {
+    const w = waiters.shift();
+    clearTimeout(w.timer);
+    if (sendJob(w, job)) {
+      const prev = delivered.get(job.id);
+      delivered.set(job.id, { job, leasedAt: Date.now(), attempts: (prev ? prev.attempts : 0) + 1 });
+      return true;
+    }
+  }
+  return false;
+}
+const IDEMPOTENT = new Set(["GET", "HEAD", "OPTIONS", "PUT", "DELETE"]);
+function sweepLeases() {
+  const now = Date.now();
+  for (const [id, d] of delivered) {
+    if (!pending.has(id)) { delivered.delete(id); continue; }
+    if (now - d.leasedAt < LEASE_MS) continue;
+    if (IDEMPOTENT.has(d.job.method) && d.attempts < MAX_ATTEMPTS) {
+      delivered.delete(id);
+      jobsRedelivered += 1;
+      if (!deliver(d.job)) queue.unshift(d.job);
+    }
+    // Non-idempotent jobs are never auto-redelivered: the core may already
+    // have executed them. They resolve via /result or the public timeout.
+  }
+}
+setInterval(sweepLeases, 5000).unref();
+setInterval(() => { // prune idle rate buckets so the map cannot grow forever
+  const now = Date.now();
+  for (const [ip, b] of buckets)
+    if (b.concurrent === 0 && now - b.updatedAt > 600000) buckets.delete(ip);
+}, 60000).unref();
+
+function healthObj() {
+  const ago = lastClientAt ? Date.now() - lastClientAt : null;
+  return {
+    ok: true, service: "francobase-relay", version: VERSION,
+    queue: queue.length, pending: pending.size, waiters: waiters.length,
+    inflight: delivered.size,
+    client_alive: waiters.length > 0 || (ago !== null && ago < CLIENT_ALIVE_MS),
+    last_client_ms_ago: ago,
+    cache: { hits: cacheHits, misses: cacheMisses, stale: cacheStale, entries: cache.size },
+    jobs: { done: jobsDone, timed_out: jobsTimedOut, redelivered: jobsRedelivered },
+    mcp_embed: mcpEmbed ? { prompts: mcpEmbed.prompts, tools: mcpEmbed.tools, state: mcpStateMode } : null,
+    uptime_s: Math.round((Date.now() - startedAt) / 1000),
+  };
+}
+
+const server = http.createServer((req, res) => {
+  let u;
+  try { u = new URL(req.url, "http://x"); }
+  catch (e) { return json(req, res, 400, { ok: false, error: "bad url" }); }
+  const path = u.pathname;
+
+  if (req.method === "GET" && path === "/health") return json(req, res, 200, healthObj());
+  if (req.method === "GET" && path === "/health/deep") {
+    const h = healthObj();
+    return json(req, res, h.client_alive ? 200 : 503, h);
+  }
+  // Edge-answer noise paths: an external checker HEADs / every ~15-20s;
+  // forwarding those through the mailbox burned worker slots for a 404.
+  if ((req.method === "GET" || req.method === "HEAD") && path === "/favicon.ico")
+    return sendBuffer(req, res, 204, { "cache-control": "public, max-age=86400" }, Buffer.alloc(0));
+  if (req.method === "GET" && path === "/robots.txt")
+    return sendBuffer(req, res, 200, { "content-type": "text/plain" }, Buffer.from("User-agent: *\nAllow: /\n"));
+  if ((req.method === "GET" || req.method === "HEAD") && path === "/") {
+    const html = "<h1>FrancoBase Relay</h1><p>Public tunnel to the WantPrompt core.</p>" +
+      "<p>Relay API: <a href=\"/functions/relay?action=health\">/functions/relay?action=health</a></p>" +
+      "<p>Health: <a href=\"/health\">/health</a></p>";
+    return sendBuffer(req, res, 200, { "content-type": "text/html" }, Buffer.from(html));
+  }
+
+  // ---- VM leg: long-poll for work ----
+  if (req.method === "GET" && path === "/poll") {
+    if (!authed(req)) return json(req, res, 401, { ok: false, error: "bad token" });
+    lastClientAt = Date.now();
+    sweepLeases();
+    pruneWaiters();
+    const waiter = { res, gzip: acceptsGzip(req), timer: null };
+    if (queue.length > 0) {
+      const job = queue.shift();
+      if (sendJob(waiter, job)) {
+        const prev = delivered.get(job.id);
+        delivered.set(job.id, { job, leasedAt: Date.now(), attempts: (prev ? prev.attempts : 0) + 1 });
+        return;
+      }
+      queue.unshift(job); // send failed; fall through to waiting
+    }
+    waiter.timer = setTimeout(() => {
+      const i = waiters.indexOf(waiter);
+      if (i >= 0) waiters.splice(i, 1);
+      if (!res.writableEnded && !res.destroyed) { res.writeHead(204); res.end(); }
+    }, POLL_HOLD_MS);
+    waiters.push(waiter);
+    // NOTE: no req.on("close") — Node fires it when the empty request body
+    // is read, which would kill the long-poll instantly.
+    return;
+  }
+
+  // ---- VM leg: post a finished result ----
+  if (req.method === "POST" && path === "/result") {
+    if (!authed(req)) return json(req, res, 401, { ok: false, error: "bad token" });
+    lastClientAt = Date.now();
+    return readBody(req, MAX_RESULT_WIRE, (buf, tooBig) => {
+      if (tooBig || !buf) return json(req, res, 413, { ok: false, error: "result too large" });
+      let raw = buf;
+      if ((req.headers["content-encoding"] || "").includes("gzip")) {
+        try { raw = zlib.gunzipSync(buf, { maxOutputLength: MAX_RESULT_WIRE }); }
+        catch (e) { return json(req, res, 400, { ok: false, error: "bad gzip" }); }
+      }
+      let r;
+      try { r = JSON.parse(raw.toString("utf8")); }
+      catch (e) { return json(req, res, 400, { ok: false, error: "bad json" }); }
+      if (!r || typeof r.id !== "string") return json(req, res, 400, { ok: false, error: "bad id" });
+      const p = pending.get(r.id);
+      delivered.delete(r.id);
+      if (!p) return json(req, res, 404, { ok: false, error: "no such pending request" });
+      clearTimeout(p.timer);
+      pending.delete(r.id);
+      jobsDone += 1;
+      const status = Number.isInteger(r.status) && r.status >= 100 && r.status <= 599 ? r.status : 200;
+      let body = Buffer.from(typeof r.bodyB64 === "string" ? r.bodyB64 : "", "base64");
+      const headers = sanitizeHeaders(r.headers);
+      // Normalize gzip bodies (v3 client flag or core's own encoding) to
+      // decoded bytes so caching and re-compression stay correct.
+      if ((r.bodyGzip || headers["content-encoding"] === "gzip") && body.length > 0) {
+        try {
+          body = zlib.gunzipSync(body, { maxOutputLength: 64 * 1024 * 1024 });
+          if (headers["content-encoding"] === "gzip") delete headers["content-encoding"];
+        } catch (e) { /* keep raw bytes + original encoding header */ }
+      }
+      if (p.cacheKey && p.cacheRule) cachePut(p.cacheKey, p.cacheRule, status, headers, body);
+      const extra = p.cacheKey ? { "x-relay-cache": "MISS" } : undefined;
+      // Answer with the original public request's encoding preferences.
+      sendBuffer(p.req, p.res, status, headers, body, extra);
+      if (p.cacheKey && inflightCache.has(p.cacheKey)) {
+        const group = inflightCache.get(p.cacheKey);
+        inflightCache.delete(p.cacheKey);
+        for (const w of group.waiters) {
+          clearTimeout(w.timer);
+          sendBuffer(w.req, w.res, status, headers, body, { "x-relay-cache": "COALESCED" });
+        }
+      }
+      return json(req, res, 200, { ok: true });
+    });
+  }
+
+  // ---- Public leg ----
+  // CORS preflight answered at edge: browsers were paying a full mailbox
+  // round trip (or failing) before every JSON POST.
+  if (req.method === "OPTIONS" && req.headers.origin &&
+      req.headers["access-control-request-method"]) {
+    return sendBuffer(req, res, 204, {
+      "access-control-allow-origin": "*",
+      "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
+      "access-control-allow-headers": req.headers["access-control-request-headers"] ||
+        "authorization, content-type, x-api-key, mcp-session-id, mcp-protocol-version",
+      "access-control-max-age": "86400",
+      "vary": "origin, access-control-request-headers",
+    }, Buffer.alloc(0));
+  }
+  const ip = clientIp(req);
+  if (!rateOk(ip)) return json(req, res, 429, { ok: false, error: "rate limited" }, { "retry-after": "10" });
+  const bucket = buckets.get(ip);
+  if (bucket.concurrent >= MAX_CONCURRENT_PER_IP)
+    return json(req, res, 429, { ok: false, error: "too many concurrent requests" }, { "retry-after": "5" });
+
+  // Stateful MCP paths stay on the VM mailbox (durable Pro keys, claim,
+  // attestation seed, bounty); stateless free traffic answers in-process.
+  const statefulMcp = req.headers.authorization || path === "/mcp/claim" ||
+    path.startsWith("/mcp/api/v1/attestation") || path.startsWith("/mcp/api/v1/bounty");
+  // CRUD tools are stateful (durable VM namespace): buffer POST /mcp, route
+  // CRUD/generate-save to mailbox, everything else to embed with replay.
+  if (mcpEmbed && (mcpStateMode === "neon" || mcpStateMode === "file") && !statefulMcp && req.method === "POST" && path === "/mcp") {
+    return readBody(req, MAX_BODY, (buf, tooBig) => {
+      if (tooBig || !buf) return json(req, res, 413, { ok: false, error: "body too large" });
+      let toolName = "";
+      try { const m = JSON.parse(buf.toString("utf8")); const one = Array.isArray(m) ? m[0] : m;
+        if (one && one.method === "tools/call") toolName = (one.params && one.params.name) || ""; } catch (e) {}
+      const CRUD = ["create_prompt","get_my_prompt","list_my_prompts","update_prompt","delete_prompt","prompt_history","rollback_prompt"];
+      if (CRUD.includes(toolName)) { req._buf = buf; /* fall through to mailbox below via re-dispatch */
+        return mailboxDispatch(req, res, u, ip, bucket, path); }
+      const { Readable } = require("stream");
+      const fake = Readable.from([buf]);
+      fake.headers = req.headers; fake.method = req.method; fake.url = req.url; fake.socket = req.socket;
+      try { return mcpEmbed.handler(fake, res); }
+      catch (e) { console.error("mcp embed handler error:", e.message);
+        if (!res.headersSent && !res.writableEnded) return json(req, res, 500, { ok: false, error: "mcp embed error" }); }
+    });
+  }
+  if (mcpEmbed && (mcpStateMode === "neon" || mcpStateMode === "file") && !statefulMcp && (path === "/mcp" || path.startsWith("/mcp/"))) {
+    try { return mcpEmbed.handler(req, res); }
+    catch (e) {
+      console.error("mcp embed handler error:", e.message);
+      if (!res.headersSent && !res.writableEnded)
+        return json(req, res, 500, { ok: false, error: "mcp embed error" });
+      try { res.destroy(); } catch (_) {}
+      return;
+    }
+  }
+
+  return mailboxDispatch(req, res, u, ip, bucket, path);
+});
+
+function mailboxDispatch(req, res, u, ip, bucket, path) {
+  const rule = cacheRule(req, u);
+  const key = rule ? req.method + " " + req.url : null;
+  let staleEntry = null;
+  if (rule) {
+    const hit = cacheGet(key, rule);
+    if (hit && !hit.stale) {
+      cacheHits += 1;
+      return sendBuffer(req, res, hit.entry.status, hit.entry.headers, hit.entry.body,
+        { "x-relay-cache": "HIT", age: String(Math.floor(hit.age / 1000)) });
+    }
+    if (hit) staleEntry = hit;
+    cacheMisses += 1;
+    // Client known-dead: serve stale now instead of a 45s timeout first.
+    if (staleEntry && (!lastClientAt || Date.now() - lastClientAt >= CLIENT_ALIVE_MS)) {
+      cacheStale += 1;
+      return sendBuffer(req, res, staleEntry.entry.status, staleEntry.entry.headers, staleEntry.entry.body,
+        { "x-relay-cache": "STALE", age: String(Math.floor(staleEntry.age / 1000)) });
+    }
+  }
+
+  // Client known-dead: fail fast with 503 instead of hanging 45s.
+  const clientDead = waiters.length === 0 &&
+    (!lastClientAt || Date.now() - lastClientAt >= CLIENT_ALIVE_MS) &&
+    Date.now() - startedAt > Number(process.env.RELAY_DEAD_GRACE_MS || 60000);
+  const upstreamRoutable = MCP_UPSTREAM && (u.pathname === "/mcp" || u.pathname.startsWith("/mcp/"));
+  if (clientDead && !staleEntry && !upstreamRoutable)
+    return json(req, res, 503, { ok: false, error: "relay offline — VM client not connected" },
+      { "retry-after": "10" });
+
+  if (queue.length >= MAX_QUEUE || pending.size >= MAX_PENDING) {
+    if (staleEntry) {
+      cacheStale += 1;
+      return sendBuffer(req, res, staleEntry.entry.status, staleEntry.entry.headers, staleEntry.entry.body,
+        { "x-relay-cache": "STALE", age: String(Math.floor(staleEntry.age / 1000)) });
+    }
+    return json(req, res, 503, { ok: false, error: "relay busy" }, { "retry-after": "5" });
+  }
+
+  bucket.concurrent += 1;
+  let released = false;
+  const release = () => { if (!released) { released = true; bucket.concurrent = Math.max(0, bucket.concurrent - 1); } };
+  res.on("finish", release);
+  res.on("close", release);
+
+  // Request coalescing: simultaneous misses for one cacheable GET share a
+  // single mailbox job instead of stampeding the tunnel.
+  if (key && inflightCache.has(key)) {
+    const group = inflightCache.get(key);
+    const waiter = { req, res, timer: null };
+    waiter.timer = setTimeout(() => {
+      const i = group.waiters.indexOf(waiter);
+      if (i >= 0) group.waiters.splice(i, 1);
+      if (group.staleEntry && !res.writableEnded) {
+        cacheStale += 1;
+        return sendBuffer(req, res, group.staleEntry.entry.status,
+          group.staleEntry.entry.headers, group.staleEntry.entry.body,
+          { "x-relay-cache": "STALE" });
+      }
+      json(req, res, 504, { ok: false, error: "relay timeout — VM client offline or slow" });
+    }, PUBLIC_WAIT_MS);
+    group.waiters.push(waiter);
+    return;
+  }
+
+  if (key) inflightCache.set(key, { waiters: [], staleEntry });
+  return readBody(req, MAX_BODY, (buf, tooBig) => {
+    if (tooBig || !buf) {
+      if (key && inflightCache.has(key)) {
+        const group = inflightCache.get(key);
+        inflightCache.delete(key);
+        for (const w of group.waiters) {
+          clearTimeout(w.timer);
+          json(w.req, w.res, 502, { ok: false, error: "relay upstream error" });
+        }
+      }
+      return json(req, res, 413, { ok: false, error: "body too large" });
+    }
+    const answerAll = (status, headers, body) => {
+      if (key && rule) cachePut(key, rule, status, headers, body);
+      sendBuffer(req, res, status, headers, body, key ? { "x-relay-cache": "MISS" } : undefined);
+      if (key && inflightCache.has(key)) {
+        const group = inflightCache.get(key);
+        inflightCache.delete(key);
+        for (const w of group.waiters) {
+          clearTimeout(w.timer);
+          sendBuffer(w.req, w.res, status, headers, body, { "x-relay-cache": "COALESCED" });
+        }
+      }
+    };
+    const queueMailbox = () => {
+    const headers = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (HOP_HEADERS.has(k)) continue;
+      headers[k] = v;
+    }
+    headers["x-forwarded-for"] = ip;
+    headers["x-forwarded-proto"] = "https";
+    const job = {
+      id: rid(), method: req.method, path: req.url,
+      headers, bodyB64: buf.toString("base64"),
+    };
+    const timer = setTimeout(() => {
+      pending.delete(job.id);
+      delivered.delete(job.id);
+      const qi = queue.findIndex((j) => j.id === job.id);
+      if (qi >= 0) queue.splice(qi, 1);
+      jobsTimedOut += 1;
+      if (key && inflightCache.has(key)) {
+        const group = inflightCache.get(key);
+        inflightCache.delete(key);
+        for (const w of group.waiters) {
+          clearTimeout(w.timer);
+          if (group.staleEntry && !w.res.writableEnded) {
+            cacheStale += 1;
+            sendBuffer(w.req, w.res, group.staleEntry.entry.status,
+              group.staleEntry.entry.headers, group.staleEntry.entry.body,
+              { "x-relay-cache": "STALE" });
+          } else {
+            json(w.req, w.res, 504, { ok: false, error: "relay timeout — VM client offline or slow" });
+          }
+        }
+      }
+      if (staleEntry && !res.writableEnded) {
+        cacheStale += 1;
+        return sendBuffer(req, res, staleEntry.entry.status, staleEntry.entry.headers, staleEntry.entry.body,
+          { "x-relay-cache": "STALE", age: String(Math.floor(staleEntry.age / 1000)) });
+      }
+      json(req, res, 504, { ok: false, error: "relay timeout — VM client offline or slow" });
+    }, PUBLIC_WAIT_MS);
+    pending.set(job.id, { req, res, timer, cacheKey: key, cacheRule: rule });
+    if (!deliver(job)) queue.push(job);
+    };
+    if (upstreamRoutable) {
+      const fwdHeaders = {};
+      for (const h of ["content-type", "authorization", "accept", "x-api-key",
+                       "mcp-session-id", "mcp-protocol-version", "user-agent"])
+        if (req.headers[h]) fwdHeaders[h] = req.headers[h];
+      if (!["GET", "HEAD"].includes(req.method)) fwdHeaders["content-length"] = buf.length;
+      const target = new URL(MCP_UPSTREAM + req.url);
+      const lib = target.protocol === "https:" ? require("https") : require("http");
+      const upReq = lib.request(target, { method: req.method, headers: fwdHeaders, timeout: 30000 }, (up) => {
+        const chunks = [];
+        up.on("data", c => chunks.push(c));
+        up.on("end", () => {
+          jobsDone += 1;
+          answerAll(up.statusCode, sanitizeHeaders(up.headers), Buffer.concat(chunks));
+        });
+      });
+      upReq.on("timeout", () => upReq.destroy(new Error("upstream timeout")));
+      upReq.on("error", () => queueMailbox());
+      if (!["GET", "HEAD"].includes(req.method)) upReq.write(buf);
+      upReq.end();
+      return;
+    }
+    queueMailbox();
+  });
+}
+
+server.headersTimeout = 15000;
+server.requestTimeout = 120000;
+server.keepAliveTimeout = 5000;
+server.maxRequestsPerSocket = 1000;
+
+if (mcpEmbed) mcpEmbed.init()
+  .then((mode) => { mcpStateMode = mode; console.log("mcp embed ready, state=" + mode); })
+  .catch((e) => { mcpStateMode = "failed: " + String(e.message).slice(0,160); console.error("mcp embed init failed, mailbox fallback:", e.message); });
+server.listen(PORT, () => {
+  console.log("francobase-relay v" + VERSION + " listening on " + PORT +
+    " (token " + (TOKEN ? "set" : "MISSING — VM leg fail-closed") + ")");
+});
