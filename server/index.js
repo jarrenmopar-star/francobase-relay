@@ -388,7 +388,7 @@ const server = http.createServer((req, res) => {
     path.startsWith("/mcp/api/v1/attestation") || path.startsWith("/mcp/api/v1/bounty");
   // CRUD tools are stateful (durable VM namespace): buffer POST /mcp, route
   // CRUD/generate-save to mailbox, everything else to embed with replay.
-  if (mcpEmbed && (mcpStateMode === "neon" || mcpStateMode === "file") && !statefulMcp && req.method === "POST" && path === "/mcp") {
+  if (mcpEmbed && (mcpStateMode === "neon" || mcpStateMode === "file") && !statefulMcp && req.method === "POST" && (path === "/mcp" || path.startsWith("/mcp/toolsets/") || /^\/mcp\/(core|marketing|dev|ops)\/?$/.test(path))) {
     return readBody(req, MAX_BODY, (buf, tooBig) => {
       if (tooBig || !buf) return json(req, res, 413, { ok: false, error: "body too large" });
       let toolName = "";
