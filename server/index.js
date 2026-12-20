@@ -23,7 +23,7 @@ const http = require("http");
 const crypto = require("crypto");
 const zlib = require("zlib");
 
-const VERSION = "3.3.0";
+const VERSION = "3.3.2";
 const PORT = Number(process.env.PORT || 8899);
 const TOKEN = process.env.RELAY_TOKEN || "";
 const POLL_HOLD_MS = Number(process.env.RELAY_POLL_HOLD_MS || 50000);
@@ -94,6 +94,7 @@ function rateOk(ip) {
 }
 
 function readBody(req, cap, cb) {
+  if (req._buf) return cb(req._buf, false);
   const chunks = [];
   let size = 0, done = false;
   const timer = setTimeout(() => { finish(null, true); req.destroy(); }, 60000);
@@ -385,6 +386,26 @@ const server = http.createServer((req, res) => {
   // attestation seed, bounty); stateless free traffic answers in-process.
   const statefulMcp = req.headers.authorization || path === "/mcp/claim" ||
     path.startsWith("/mcp/api/v1/attestation") || path.startsWith("/mcp/api/v1/bounty");
+  // CRUD tools are stateful (durable VM namespace): buffer POST /mcp, route
+  // CRUD/generate-save to mailbox, everything else to embed with replay.
+  if (mcpEmbed && (mcpStateMode === "neon" || mcpStateMode === "file") && !statefulMcp && req.method === "POST" && path === "/mcp") {
+    return readBody(req, MAX_BODY, (buf, tooBig) => {
+      if (tooBig || !buf) return json(req, res, 413, { ok: false, error: "body too large" });
+      let toolName = "", toolArgs = {};
+      try { const m = JSON.parse(buf.toString("utf8")); const one = Array.isArray(m) ? m[0] : m;
+        if (one && one.method === "tools/call") { toolName = (one.params && one.params.name) || ""; toolArgs = (one.params && one.params.arguments) || {}; } } catch (e) {}
+      const CRUD = ["create_prompt","get_my_prompt","list_my_prompts","update_prompt","delete_prompt","prompt_history","rollback_prompt"];
+      // generate_prompt is stateless unless save:true, which writes a namespace.
+      if (CRUD.includes(toolName) || (toolName === "generate_prompt" && toolArgs.save)) { req._buf = buf; /* fall through to mailbox below via re-dispatch */
+        return mailboxDispatch(req, res, u, ip, bucket, path); }
+      const { Readable } = require("stream");
+      const fake = Readable.from([buf]);
+      fake.headers = req.headers; fake.method = req.method; fake.url = req.url; fake.socket = req.socket;
+      try { return mcpEmbed.handler(fake, res); }
+      catch (e) { console.error("mcp embed handler error:", e.message);
+        if (!res.headersSent && !res.writableEnded) return json(req, res, 500, { ok: false, error: "mcp embed error" }); }
+    });
+  }
   if (mcpEmbed && (mcpStateMode === "neon" || mcpStateMode === "file") && !statefulMcp && (path === "/mcp" || path.startsWith("/mcp/"))) {
     try { return mcpEmbed.handler(req, res); }
     catch (e) {
@@ -396,6 +417,10 @@ const server = http.createServer((req, res) => {
     }
   }
 
+  return mailboxDispatch(req, res, u, ip, bucket, path);
+});
+
+function mailboxDispatch(req, res, u, ip, bucket, path) {
   const rule = cacheRule(req, u);
   const key = rule ? req.method + " " + req.url : null;
   let staleEntry = null;
@@ -552,7 +577,7 @@ const server = http.createServer((req, res) => {
     }
     queueMailbox();
   });
-});
+}
 
 server.headersTimeout = 15000;
 server.requestTimeout = 120000;
