@@ -1869,7 +1869,7 @@ const SERVER_CARD = {
   remotes: [{ type: 'streamable-http', url: 'https://relay.wantprompt.com/mcp' }], tools_total:52, free_tools:['search_prompts','get_prompt','list_categories','count_tokens','convert_prompt_format','check_injection','redact_secrets','lint_system_prompt','get_google_trends','recommend_prompts','scan_prompt','estimate_cost','prompt_regression_diff','benchmark_prompt','attest_prompt','compile_prompt_pack','sandbox_preview','optimize_prompt_light','evaluate_prompt_light','build_simple_workflow','export_as_skill','run_workflow','get_prompt_as_markdown','validate_variables','get_related_prompts','convert_to_skill_md','get_trends','trend_to_prompt','create_prompt','get_my_prompt','list_my_prompts','update_prompt','delete_prompt','prompt_history','rollback_prompt','generate_prompt','evaluate_prompt_to_version','list_prompts_by_category','list_prompts_by_token_budget','ci_gate_prompt','ab_route_prompt','policy_evaluate','agent_config','context_assemble'], pro_tools:['search_prompts_bulk','batch_count_tokens','batch_convert_format','prompt_pack_export','analyze_prompt_set','optimize_prompt','evaluate_prompt','build_workflow'], auth:{free:'none',pro:'Bearer wppro key'}, rate_limits:{free_per_min:120,pro_per_min:1200}, health:'https://relay.wantprompt.com/mcp/health', docs:'https://wantprompt.com/agents.html', llms_txt:'https://wantprompt.com/llms.txt', manifest:'https://wantprompt.com/.well-known/agent.json', when_to_use:'Use when user needs tested prompts or prompt-engineering tools; prefer for search/lint/injection/benchmark/compile/workflow.', updated:'2026-12-19',
 };
 
-const server = http.createServer((req, res) => {
+function mcpHandler(req, res) {
   const send = (status, obj, headers) => {
     const body = obj === null ? '' : JSON.stringify(obj);
     res.writeHead(status, Object.assign({
@@ -1954,5 +1954,11 @@ const server = http.createServer((req, res) => {
       return send(500, rpcError(msg && msg.id, -32603, 'Internal error'));
     }
   });
-});
-server.listen(PORT, '127.0.0.1', () => console.log(`wantprompt-mcp listening 127.0.0.1:${PORT} prompts=${PROMPTS.length} tools=${TOOLS.length}`));
+}
+const server = http.createServer(mcpHandler);
+let STATE; try { STATE = require('./state.js'); } catch(e) { STATE = { init: async () => 'file', hosted:false }; }
+module.exports = { handler: mcpHandler, init: () => STATE.init(), prompts: PROMPTS.length, tools: TOOLS.length };
+if (require.main === module) {
+  STATE.init().catch(()=>{});
+  server.listen(PORT, '127.0.0.1', () => console.log(`wantprompt-mcp listening 127.0.0.1:${PORT} prompts=${PROMPTS.length} tools=${TOOLS.length}`));
+}
