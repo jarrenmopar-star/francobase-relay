@@ -26,10 +26,12 @@ var U = (function () {
   function costPerCall(tokensIn, tokensOut, priceInPerM, priceOutPerM) {
     return (fin(tokensIn) / 1e6) * fin(priceInPerM) + (fin(tokensOut) / 1e6) * fin(priceOutPerM);
   }
-  // List prices checked Dec 8, 2026 (multiple sources) — verify with your provider.
+  // Claude 5.6 list prices verified Dec 22, 2026 (Anthropic: Opus 5.6 $4/$20, Sonnet 5.6 $2/$10 per 1M, cache read $0.20/$0.10); other list prices checked Dec 8, 2026 — verify with your provider.
   // cache = cache-read price per 1M. Haiku 5.5: prompts >100k tokens billed 5x.
   var MODELS = [
     { name: 'Claude Fable 5.2', priceIn: 8, priceOut: 40, cache: 0.20 },
+    { name: 'Claude Opus 5.6', priceIn: 4, priceOut: 20, cache: 0.20 },
+    { name: 'Claude Sonnet 5.6', priceIn: 2, priceOut: 10, cache: 0.10 },
     { name: 'Claude Opus 5.5', priceIn: 4, priceOut: 20, cache: 0.20 },
     { name: 'Claude Sonnet 5.5', priceIn: 2, priceOut: 10, cache: 0.10 },
     { name: 'Claude Haiku 5.5', priceIn: 0.10, priceOut: 0.50, cache: 0.01 },
@@ -39,6 +41,8 @@ var U = (function () {
   ];
   // Anthropic: cache write 1.25x input (5-min TTL) or 2x (1-hour). OpenAI: no write premium.
   var CACHE_PRESETS = {
+    sonnet56: { label: 'Claude Sonnet 5.6', provider: 'anthropic', pricePerM: 2, cacheReadPerM: 0.10 },
+    opus56: { label: 'Claude Opus 5.6', provider: 'anthropic', pricePerM: 4, cacheReadPerM: 0.20 },
     sonnet: { label: 'Claude Sonnet 5.5', provider: 'anthropic', pricePerM: 2, cacheReadPerM: 0.10 },
     opus:   { label: 'Claude Opus 5.5', provider: 'anthropic', pricePerM: 4, cacheReadPerM: 0.20 },
     haiku:  { label: 'Claude Haiku 5.5', provider: 'anthropic', pricePerM: 0.10, cacheReadPerM: 0.01 },
