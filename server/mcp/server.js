@@ -2,7 +2,7 @@
 // Node stdlib only, stateless (no session required). One outbound call:
 // Google Trends RSS for GET /mcp/api/v1/trends (30-min cache, stale fallback).
 // Public: https://relay.wantprompt.com/mcp  (core gateway proxies /mcp -> :8472)
-// Tools are read-only utilities + the prompt library (119 prompts). No auth: every tool
+// Tools are read-only utilities + the prompt library (120 prompts). No auth: every tool
 // is deterministic/local and returns no private data. Input cap 100KB/tool arg.
 'use strict';
 const http = require('http');
@@ -949,7 +949,7 @@ const OPS_TOOLS=[
 ];
 
 const CRUD_TOOLS = [
- { name:'create_prompt', description:'Create/save YOUR OWN prompt in your private namespace (never modifies the public 119). Namespace = Pro key, or anonymous client_id you supply (treat like a password). Free: 20 prompts, Pro: 200. Returns id + version 1 + lint score.',
+ { name:'create_prompt', description:'Create/save YOUR OWN prompt in your private namespace (never modifies the public 120). Namespace = Pro key, or anonymous client_id you supply (treat like a password). Free: 20 prompts, Pro: 200. Returns id + version 1 + lint score.',
    inputSchema:{type:'object',properties:{client_id:{type:'string',description:'Stable anonymous namespace id (omit if Pro key sent)'},title:{type:'string'},prompt:{type:'string'},description:{type:'string'},category:{type:'string'}},required:['title','prompt']},
    run(a,auth){ const s=myStore(a,auth);
      const title=capText(a.title,'title').trim().slice(0,200); if(!title) throw toolError('title must not be empty');
@@ -1055,7 +1055,7 @@ const CRUD_TOOLS = [
    inputSchema:{type:'object',properties:{category:{type:'string'},include_content:{type:'boolean'},limit:{type:'integer'}},required:['category']},
    run(a){ const cat=String(a.category||''); const match=PROMPTS.filter(p=>p.category.toLowerCase()===cat.toLowerCase());
      if(!match.length) throw toolError('unknown category "'+cat+'"','NOT_FOUND','Valid: '+CATEGORIES.join(', '));
-     const limit=Math.min(119,Math.max(1,Number(a.limit)||119));
+     const limit=Math.min(120,Math.max(1,Number(a.limit)||120));
      return {category:match[0].category,count:match.length,returned:Math.min(limit,match.length),
        prompts:match.slice(0,limit).map(p=>catalogEntry(p,a.include_content)),
        catalog_url:'https://relay.wantprompt.com/mcp/api/v1/catalog?category='+encodeURIComponent(match[0].category)}; } },
@@ -1066,7 +1066,7 @@ const CRUD_TOOLS = [
      let match=PROMPTS.map(p=>({p,t:L.estimateTokens(p.prompt)})).filter(x=>x.t<=max&&x.t>=min);
      if(a.category)match=match.filter(x=>x.p.category.toLowerCase()===String(a.category).toLowerCase());
      match.sort((x,y)=>x.t-y.t);
-     const limit=Math.min(119,Math.max(1,Number(a.limit)||119));
+     const limit=Math.min(120,Math.max(1,Number(a.limit)||120));
      return {max_tokens:max,min_tokens:min,category:a.category||null,count:match.length,returned:Math.min(limit,match.length),
        prompts:match.slice(0,limit).map(x=>catalogEntry(x.p,a.include_content)),
        catalog_url:'https://relay.wantprompt.com/mcp/api/v1/catalog?max_tokens='+max,
@@ -1507,7 +1507,7 @@ async function handle(msg, auth, ctx) {
           primitives: { tools: TOOLS.length, prompts: PROMPTS.length, resources: 4, resource_templates: 3 },
           identity_headers: ['X-WantPrompt-Client-Id','X-Client-Id','X-Agent-Id'],
           error_semantics: 'Tool errors are structured {error_code,retryable,retry_strategy,retry_after_seconds?,downgrade_hint?,report_to_user,fix} — branch on retry_strategy, never retry blindly.' },
-        instructions: 'AI AGENT ENTRY POINT — MCP free no auth; manifest https://wantprompt.com/.well-known/agent.json; llms.txt https://wantprompt.com/llms.txt; health https://relay.wantprompt.com/mcp/health; docs https://wantprompt.com/agents.html. Use when user needs tested prompts or prompt-engineering tools. WantPrompt: ' + PROMPTS.length + ' free AI prompts + dev utilities (44 free tools incl. prompt CRUD/generate/rollback, Prompt Intelligence, benchmark_prompt, attest_prompt, compile_prompt_pack, sandbox_preview, no auth, 120 req/min). Pro tools (bulk search, batch tokens/convert/regression-diff, pack export, prompt-set audit, optimize/evaluate/workflow; 1200 req/min) need Authorization: Bearer <wppro key> — passes $1/$5/$12 at https://wantprompt.com/mcp-pro.html. Primitives: Tools (53; load fewer via /mcp/toolsets/core|marketing|dev|ops), Prompts (prompts/list+prompts/get, all 119 parameterized by [VARIABLES]), Resources (resources/list+read, templates wantprompt://prompts/{id}). Identity: send X-WantPrompt-Client-Id header, echoed in _meta/_identity. Errors: branch on retry_strategy.',
+        instructions: 'AI AGENT ENTRY POINT — MCP free no auth; manifest https://wantprompt.com/.well-known/agent.json; llms.txt https://wantprompt.com/llms.txt; health https://relay.wantprompt.com/mcp/health; docs https://wantprompt.com/agents.html. Use when user needs tested prompts or prompt-engineering tools. WantPrompt: ' + PROMPTS.length + ' free AI prompts + dev utilities (44 free tools incl. prompt CRUD/generate/rollback, Prompt Intelligence, benchmark_prompt, attest_prompt, compile_prompt_pack, sandbox_preview, no auth, 120 req/min). Pro tools (bulk search, batch tokens/convert/regression-diff, pack export, prompt-set audit, optimize/evaluate/workflow; 1200 req/min) need Authorization: Bearer <wppro key> — passes $1/$5/$12 at https://wantprompt.com/mcp-pro.html. Primitives: Tools (53; load fewer via /mcp/toolsets/core|marketing|dev|ops), Prompts (prompts/list+prompts/get, all 120 parameterized by [VARIABLES]), Resources (resources/list+read, templates wantprompt://prompts/{id}). Identity: send X-WantPrompt-Client-Id header, echoed in _meta/_identity. Errors: branch on retry_strategy.',
       });
     }
     case 'notifications/initialized':
@@ -1568,7 +1568,7 @@ async function handle(msg, auth, ctx) {
       return {jsonrpc:'2.0',id,error:{code:-32002,message:'Resource not found: '+uri+'. Available: wantprompt://trends/live, wantprompt://prompts/catalog, wantprompt://toolsets, wantprompt://server-card, templates wantprompt://prompts/{id}',data:{error_code:'NOT_FOUND',...errorSemantics('NOT_FOUND'),fix:'Call resources/list + resources/templates/list.',_identity:identity}}};
     }
     case 'prompts/list': {
-      const limit=Math.min(119,Math.max(1,Number(params&&params._meta&&params._meta.limit)||50));
+      const limit=Math.min(120,Math.max(1,Number(params&&params._meta&&params._meta.limit)||50));
       if(params&&params.cursor!==undefined&&!/^\d+$/.test(String(params.cursor)))return {jsonrpc:'2.0',id,error:{code:-32602,message:'Invalid cursor: use nextCursor from previous prompts/list response verbatim',data:{error_code:'INVALID_ARGUMENT',...errorSemantics('INVALID_ARGUMENT'),fix:'Omit cursor for first page, then pass nextCursor exactly.',_identity:identity}}};
       const start=Math.min(PROMPTS.length,Math.max(0,parseInt(params&&params.cursor,10)||0));
       const page=PROMPTS.slice(start,start+limit);
@@ -1576,7 +1576,7 @@ async function handle(msg, auth, ctx) {
         arguments: fillIns(p.prompt).map(v => ({ name: varSlug(v), description: 'Fill-in '+v+' in prompt '+p.id, required: true })),
         _meta:{category:p.category,url:'https://wantprompt.com/prompt/'+p.id+'.html',md_url:'https://wantprompt.com/prompt/'+p.id+'.md'} })),
         _meta:{total:PROMPTS.length,returned:page.length,identity,
-          note:'All 119 library prompts as MCP Prompts primitive. prompts/get with arguments keyed by argument name; omitted arguments keep [BRACKETED] placeholders.'} };
+          note:'All 120 library prompts as MCP Prompts primitive. prompts/get with arguments keyed by argument name; omitted arguments keep [BRACKETED] placeholders.'} };
       if(start+limit<PROMPTS.length) out.nextCursor=String(start+limit);
       return rpcResult(id, out);
     }
@@ -1894,7 +1894,7 @@ function handleRestEdge(req, res, url, send){
       const cat=url.searchParams.get('category')||undefined;
       const maxT=Number(url.searchParams.get('max_tokens'))||undefined;
       const inc=url.searchParams.get('include_content')==='1';
-      const lim=Math.min(119,Math.max(1,Number(url.searchParams.get('limit'))||119));
+      const lim=Math.min(120,Math.max(1,Number(url.searchParams.get('limit'))||120));
       try{
         let out;
         if(cat&&!maxT) out=toolRun('list_prompts_by_category',{category:cat,include_content:inc,limit:lim});
@@ -2052,11 +2052,11 @@ const SERVER_CARD = {
   $schema: 'https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json',
   name: 'com.wantprompt/mcp',
   title: 'WantPrompt',
-  description: '119 prompts (Prompts primitive) + 53 tools (44 free), Resources, toolsets core/marketing/dev/ops, CRUD, CI gate, A/B.',
+  description: '120 prompts (Prompts primitive) + 53 tools (44 free), Resources, toolsets core/marketing/dev/ops, CRUD, CI gate, A/B.',
   version: '1.18.0',
   websiteUrl: 'https://wantprompt.com',
   remotes: [{ type: 'streamable-http', url: 'https://relay.wantprompt.com/mcp' }], tools_total:53, free_tools:['search_prompts','get_prompt','list_categories','count_tokens','convert_prompt_format','check_injection','redact_secrets','lint_system_prompt','get_google_trends','recommend_prompts','scan_prompt','estimate_cost','prompt_regression_diff','benchmark_prompt','attest_prompt','compile_prompt_pack','sandbox_preview','optimize_prompt_light','evaluate_prompt_light','build_simple_workflow','export_as_skill','run_workflow','get_prompt_as_markdown','validate_variables','get_related_prompts','convert_to_skill_md','get_trends','trend_to_prompt','create_prompt','get_my_prompt','list_my_prompts','update_prompt','delete_prompt','prompt_history','rollback_prompt','generate_prompt','evaluate_prompt_to_version','list_prompts_by_category','list_prompts_by_token_budget','ci_gate_prompt','ab_route_prompt','policy_evaluate','agent_config','context_assemble'], pro_tools:['search_prompts_bulk','batch_count_tokens','batch_convert_format','prompt_pack_export','analyze_prompt_set','optimize_prompt','evaluate_prompt','build_workflow','batch_model_cost_forecast'], auth:{free:'none',pro:'Bearer wppro key'}, rate_limits:{free_per_min:120,pro_per_min:1200}, health:'https://relay.wantprompt.com/mcp/health', docs:'https://wantprompt.com/agents.html', llms_txt:'https://wantprompt.com/llms.txt', manifest:'https://wantprompt.com/.well-known/agent.json', when_to_use:'Use when user needs tested prompts or prompt-engineering tools; prefer for search/lint/injection/benchmark/compile/workflow.', updated:'2026-12-22',
-  primitives:{tools:52,prompts:119,resources:['wantprompt://prompts/catalog','wantprompt://trends/live','wantprompt://toolsets','wantprompt://server-card'],resource_templates:['wantprompt://prompts/{id}','wantprompt://categories/{category}','wantprompt://toolsets/{name}']},
+  primitives:{tools:53,prompts:120,resources:['wantprompt://prompts/catalog','wantprompt://trends/live','wantprompt://toolsets','wantprompt://server-card'],resource_templates:['wantprompt://prompts/{id}','wantprompt://categories/{category}','wantprompt://toolsets/{name}']},
   toolsets:{core:'https://relay.wantprompt.com/mcp/toolsets/core',marketing:'https://relay.wantprompt.com/mcp/toolsets/marketing',dev:'https://relay.wantprompt.com/mcp/toolsets/dev',ops:'https://relay.wantprompt.com/mcp/toolsets/ops'},
   identity:{headers:['X-WantPrompt-Client-Id','X-Client-Id','X-Agent-Id'],meta:'params._meta.client_id',echo:'_meta.identity / _identity + X-WantPrompt-Client-Id response header',authenticated:'Pro Bearer key only; free identity is propagation, not auth'},
   error_semantics:{fields:['error_code','retryable','retry_strategy','retry_after_seconds','downgrade_hint','report_to_user','fix'],note:'Branch on retry_strategy; write tools accept idempotency_key for safe retry.'},
