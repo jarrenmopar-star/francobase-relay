@@ -23,7 +23,7 @@ const http = require("http");
 const crypto = require("crypto");
 const zlib = require("zlib");
 
-const VERSION = "3.5.0-coldkiller";
+const VERSION = "3.6.0-security";
 const PORT = Number(process.env.PORT || 8899);
 const TOKEN = process.env.RELAY_TOKEN || "";
 const POLL_HOLD_MS = Number(process.env.RELAY_POLL_HOLD_MS || 50000);
@@ -156,7 +156,7 @@ const COMPRESSIBLE = /^(text\/|application\/(json|javascript|xml|xhtml)|image\/s
 
 function sendBuffer(req, res, status, headers, body, extra) {
   if (res.writableEnded || res.destroyed) return;
-  const h = Object.assign({}, headers, extra || {});
+  const h = Object.assign({"x-content-type-options":"nosniff","x-frame-options":"DENY","referrer-policy":"strict-origin-when-cross-origin","permissions-policy":"camera=(), microphone=(), geolocation=()","strict-transport-security":"max-age=31536000; includeSubDomains"}, headers, extra || {});
   let payload = body;
   if (req.method !== "HEAD" && body.length > 1024 && !h["content-encoding"] &&
       COMPRESSIBLE.test(h["content-type"] || "") && acceptsGzip(req)) {
