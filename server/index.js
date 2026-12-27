@@ -23,7 +23,7 @@ const http = require("http");
 const crypto = require("crypto");
 const zlib = require("zlib");
 
-const VERSION = "3.3.0";
+const VERSION = "3.4.0-latency";
 const PORT = Number(process.env.PORT || 8899);
 const TOKEN = process.env.RELAY_TOKEN || "";
 const POLL_HOLD_MS = Number(process.env.RELAY_POLL_HOLD_MS || 50000);
@@ -64,7 +64,27 @@ const inflightCache = new Map(); // cacheKey -> {waiters:[{req,res,timer}], stal
 let lastClientAt = 0;
 let cacheHits = 0, cacheMisses = 0, cacheStale = 0;
 let jobsDone = 0, jobsTimedOut = 0, jobsRedelivered = 0;
+
 const startedAt = Date.now();
+// ---- Latency layer v3.4: deterministic RPC cache + SWR + coalescing +
+// precompressed bodies + histogram. Stateless read-only MCP only.
+const rpcCache=new Map(); const rpcInflight=new Map();
+const latHist={n:0,sum:0,max:0,buckets:{50:0,100:0,250:0,500:0,1000:0,2500:0,inf:0},hits:0,misses:0,coalesced:0};
+const CACHEABLE_TOOLS=new Set(["search_prompts","get_prompt","list_categories","count_tokens","check_injection","lint_system_prompt","recommend_prompts","get_related_prompts","list_prompts_by_category","list_prompts_by_token_budget","get_prompt_as_markdown","validate_variables","scan_prompt","estimate_cost","convert_prompt_format","convert_to_skill_md","export_as_skill","redact_secrets","get_trends"]);
+function rpcKey(buf){try{const m=JSON.parse(buf.toString("utf8"));if(Array.isArray(m))return null;
+ if(["tools/list","prompts/list","resources/list","resources/templates/list","ping","initialize"].includes(m.method))return m.method+JSON.stringify(m.params||{});
+ if(m.method==="tools/call"&&CACHEABLE_TOOLS.has(m.params?.name))return "call:"+m.params.name+JSON.stringify(m.params.arguments||{});
+}catch(e){}return null}
+function latRecord(ms){latHist.n++;latHist.sum+=ms;latHist.max=Math.max(latHist.max,ms);
+ for(const b of [50,100,250,500,1000,2500])if(ms<=b){latHist.buckets[b]++;return}latHist.buckets.inf++}
+function sendCached(req,res,e,tag,t0){const ae=req.headers["accept-encoding"]||"";
+ const useBr=e.br&&ae.includes("br"),useGz=!useBr&&e.gz&&ae.includes("gzip");
+ res.writeHead(e.status,{"content-type":"application/json","access-control-allow-origin":"*",
+  "x-relay-cache":tag,"x-cache-age-ms":String(Date.now()-e.at),
+  "server-timing":`cache;dur=${Date.now()-t0}`,"cache-control":"public, max-age=60, stale-while-revalidate=300",
+  ...(useBr?{"content-encoding":"br"}:useGz?{"content-encoding":"gzip"}:{}),"vary":"accept-encoding"});
+ res.end(useBr?e.br:useGz?e.gz:e.body)}
+
 
 function rid() { return "job_" + crypto.randomUUID(); }
 
@@ -388,7 +408,7 @@ const server = http.createServer((req, res) => {
     path.startsWith("/mcp/api/v1/attestation") || path.startsWith("/mcp/api/v1/bounty");
   // CRUD tools are stateful (durable VM namespace): buffer POST /mcp, route
   // CRUD/generate-save to mailbox, everything else to embed with replay.
-  if (mcpEmbed && (mcpStateMode === "neon" || mcpStateMode === "file") && !statefulMcp && req.method === "POST" && (path === "/mcp" || path.startsWith("/mcp/toolsets/") || /^\/mcp\/(core|marketing|dev|ops)\/?$/.test(path))) {
+  if (mcpEmbed && (mcpStateMode === "neon" || mcpStateMode === "file") && !statefulMcp && req.method === "POST" && path === "/mcp") {
     return readBody(req, MAX_BODY, (buf, tooBig) => {
       if (tooBig || !buf) return json(req, res, 413, { ok: false, error: "body too large" });
       let toolName = "";
@@ -397,9 +417,27 @@ const server = http.createServer((req, res) => {
       const CRUD = ["create_prompt","get_my_prompt","list_my_prompts","update_prompt","delete_prompt","prompt_history","rollback_prompt","evaluate_prompt_to_version","ci_gate_prompt","ab_route_prompt","agent_config"];
       if (CRUD.includes(toolName)) { req._buf = buf; /* fall through to mailbox below via re-dispatch */
         return mailboxDispatch(req, res, u, ip, bucket, path); }
+      const t0=Date.now(); const ck=rpcKey(buf);
+      if(ck){const e=rpcCache.get(ck);
+        if(e&&Date.now()-e.at<60000){latHist.hits++;latRecord(Date.now()-t0);return sendCached(req,res,e,"HIT",t0)}
+        if(rpcInflight.has(ck)){latHist.coalesced++;rpcInflight.get(ck).push({req,res,t0});return}
+        rpcInflight.set(ck,[]);}
       const { Readable } = require("stream");
       const fake = Readable.from([buf]);
       fake.headers = req.headers; fake.method = req.method; fake.url = req.url; fake.socket = req.socket;
+      if(ck){const chunks=[];const ow=res.write.bind(res),oe=res.end.bind(res);let status=200;
+        const owh=res.writeHead.bind(res);res.writeHead=(s,h)=>{status=s;return owh(s,h)};
+        res.write=(c,...a)=>{if(c)chunks.push(Buffer.from(c));return ow(c,...a)};
+        res.end=(c,...a)=>{if(c&&typeof c!=="function")chunks.push(Buffer.from(c));
+          const body=Buffer.concat(chunks);const ms=Date.now()-t0;latRecord(ms);latHist.misses++;
+          if(status===200&&body.length>0&&body.length<512*1024){const e={status,body,at:Date.now(),
+            gz:zlib.gzipSync(body,{level:9}),br:zlib.brotliCompressSync(body)};
+            if(rpcCache.size>=256)rpcCache.delete(rpcCache.keys().next().value);
+            rpcCache.set(ck,e);
+            for(const w of rpcInflight.get(ck)||[])sendCached(w.req,w.res,e,"COALESCED",w.t0);}
+          rpcInflight.delete(ck);
+          try{res.setHeader("server-timing",`embed;dur=${ms}`);res.setHeader("x-relay-cache","MISS")}catch(_){}
+          return oe(c,...a)};}
       try { return mcpEmbed.handler(fake, res); }
       catch (e) { console.error("mcp embed handler error:", e.message);
         if (!res.headersSent && !res.writableEnded) return json(req, res, 500, { ok: false, error: "mcp embed error" }); }
