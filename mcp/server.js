@@ -2,7 +2,7 @@
 // Node stdlib only, stateless (no session required). One outbound call:
 // Google Trends RSS for GET /mcp/api/v1/trends (30-min cache, stale fallback).
 // Public: https://relay.wantprompt.com/mcp  (core gateway proxies /mcp -> :8472)
-// Tools are read-only utilities + the prompt library (119 prompts). No auth: every tool
+// Tools are read-only utilities + the prompt library (120 prompts). No auth: every tool
 // is deterministic/local and returns no private data. Input cap 100KB/tool arg.
 'use strict';
 const http = require('http');
@@ -24,7 +24,7 @@ const MAX_BODY_PRO = 2 * 1024 * 1024;
 const UPGRADE_URL = 'https://wantprompt.com/mcp-pro.html';
 const MAX_TEXT = 100 * 1024;
 const SUPPORTED = ['2025-03-26', '2024-11-05'];
-const SERVER = { name: 'wantprompt', title: 'WantPrompt', version: '1.18.0' };
+const SERVER = { name: 'wantprompt', title: 'WantPrompt', version: '1.19.0' };
 
 // Bundled prompts copy; refresh: cp site/prompts.json mcp/prompts.json + restart.
 let PROMPTS = [];
@@ -949,7 +949,7 @@ const OPS_TOOLS=[
 ];
 
 const CRUD_TOOLS = [
- { name:'create_prompt', description:'Create/save YOUR OWN prompt in your private namespace (never modifies the public 119). Namespace = Pro key, or anonymous client_id you supply (treat like a password). Free: 20 prompts, Pro: 200. Returns id + version 1 + lint score.',
+ { name:'create_prompt', description:'Create/save YOUR OWN prompt in your private namespace (never modifies the public 120). Namespace = Pro key, or anonymous client_id you supply (treat like a password). Free: 20 prompts, Pro: 200. Returns id + version 1 + lint score.',
    inputSchema:{type:'object',properties:{client_id:{type:'string',description:'Stable anonymous namespace id (omit if Pro key sent)'},title:{type:'string'},prompt:{type:'string'},description:{type:'string'},category:{type:'string'}},required:['title','prompt']},
    run(a,auth){ const s=myStore(a,auth);
      const title=capText(a.title,'title').trim().slice(0,200); if(!title) throw toolError('title must not be empty');
@@ -1055,7 +1055,7 @@ const CRUD_TOOLS = [
    inputSchema:{type:'object',properties:{category:{type:'string'},include_content:{type:'boolean'},limit:{type:'integer'}},required:['category']},
    run(a){ const cat=String(a.category||''); const match=PROMPTS.filter(p=>p.category.toLowerCase()===cat.toLowerCase());
      if(!match.length) throw toolError('unknown category "'+cat+'"','NOT_FOUND','Valid: '+CATEGORIES.join(', '));
-     const limit=Math.min(119,Math.max(1,Number(a.limit)||119));
+     const limit=Math.min(120,Math.max(1,Number(a.limit)||120));
      return {category:match[0].category,count:match.length,returned:Math.min(limit,match.length),
        prompts:match.slice(0,limit).map(p=>catalogEntry(p,a.include_content)),
        catalog_url:'https://relay.wantprompt.com/mcp/api/v1/catalog?category='+encodeURIComponent(match[0].category)}; } },
@@ -1066,7 +1066,7 @@ const CRUD_TOOLS = [
      let match=PROMPTS.map(p=>({p,t:L.estimateTokens(p.prompt)})).filter(x=>x.t<=max&&x.t>=min);
      if(a.category)match=match.filter(x=>x.p.category.toLowerCase()===String(a.category).toLowerCase());
      match.sort((x,y)=>x.t-y.t);
-     const limit=Math.min(119,Math.max(1,Number(a.limit)||119));
+     const limit=Math.min(120,Math.max(1,Number(a.limit)||120));
      return {max_tokens:max,min_tokens:min,category:a.category||null,count:match.length,returned:Math.min(limit,match.length),
        prompts:match.slice(0,limit).map(x=>catalogEntry(x.p,a.include_content)),
        catalog_url:'https://relay.wantprompt.com/mcp/api/v1/catalog?max_tokens='+max,
@@ -1445,8 +1445,89 @@ const ANNOTATIONS={
  compile_prompt_pack:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
  context_assemble:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
  policy_evaluate:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false}};
+// ---- outputSchema (v1.19.0): per-tool structuredContent contract ----------
+// Derived from live-probed structuredContent of every tool (incl. batch /
+// save / action variants), then widened where a field is conditionally null.
+// additionalProperties:true throughout: conditional fields (_cache, _hint,
+// idempotent_replay, saved, error branches) stay valid; required[] lists only
+// fields present on every success branch. Error results (isError:true) carry
+// the structured error shape instead and are exempt per MCP spec.
+// Top-level fields are typed per tool; nested objects/arrays-of-objects are
+// typed generic (object/array) to keep tools/list context-lean. Helpers keep
+// the table compact; shared refs serialize by value.
+const _s={type:'string'},_n={type:'number'},_i={type:'integer'},_b={type:'boolean'},
+ _a={type:'array'},_o={type:'object',additionalProperties:true},_any={};
+const arr=items=>({type:'array',items});
+const obj=properties=>({type:'object',properties,additionalProperties:true});
+const mapOf=v=>({type:'object',additionalProperties:v});
+const nul=t=>({type:[t.type,'null'],...(t.properties?{properties:t.properties}:{}),
+ ...(t.items?{items:t.items}:{}),...(t.additionalProperties!==undefined?{additionalProperties:t.additionalProperties}:{})});
+// Envelope added by tools/call to every success structuredContent.
+// _identity:{client_id,identity_source,tier,acting_for,authenticated,note}
+// _rate_limit:{limit,window,tier,note} — typed generic here to keep
+// tools/list lean (envelope repeats on all 53 tools).
+const OUTPUT_ENVELOPE={_identity:_o,_rate_limit:_o,_cache:_s,_hint:_s,idempotent_replay:_b};
+const OUTPUT_SCHEMAS={
+ search_prompts:{p:{query:_s,count:_i,results:_a,method:_s},r:["query", "count", "results", "method"]},
+ get_prompt:{p:{id:_s,title:_s,category:nul(_s),description:_s,use_case:_s,prompt:_s,content:_s,variables:_a,token_estimate:_i,fill_ins:arr(_s),url:_s,md_url:_s,run_url:_s},r:["id", "title", "category", "description", "use_case", "prompt", "content", "variables", "token_estimate", "fill_ins", "url", "md_url", "run_url"]},
+ list_categories:{p:{total_prompts:_i,categories:_a},r:["total_prompts", "categories"]},
+ count_tokens:{p:{estimated_tokens:_i,characters:_i,words:_i,lines:_i,note:_s},r:["estimated_tokens", "characters", "words", "lines", "note"]},
+ convert_prompt_format:{p:{detected_format:_s,converted_to:_s,messages:_i,output:_s},r:["detected_format", "converted_to", "messages", "output"]},
+ check_injection:{p:{passed:_b,score:_n,risk_score:_n,level:_s,total_findings:_i,findings:_a,estimated_tokens:_i,patched_prompt:_s,untrusted:_b,next_steps:arr(_s),note:_s},r:["passed", "score", "risk_score", "level", "total_findings", "findings", "estimated_tokens", "patched_prompt", "untrusted", "next_steps", "note"]},
+ redact_secrets:{p:{redacted:_s,counts:mapOf(_i),total:_i},r:["redacted", "counts", "total"]},
+ lint_system_prompt:{p:{passed:_b,score:_n,risk_score:_n,words:_i,estimated_tokens:_i,findings:_a,patched_prompt:_s,next_steps:arr(_s),note:_s},r:["passed", "score", "risk_score", "words", "estimated_tokens", "findings", "patched_prompt", "next_steps", "note"]},
+ get_google_trends:{p:{source:_s,updated_at:_s,geo:_s,cached:_b,trends:_a},r:["source", "updated_at", "geo", "cached", "trends"]},
+ search_prompts_bulk:{p:{results:_a},r:["results"]},
+ batch_count_tokens:{p:{items:_a,total_estimated_tokens:_i,total_characters:_i,note:_s},r:["items", "total_estimated_tokens", "total_characters", "note"]},
+ batch_convert_format:{p:{results:_a},r:["results"]},
+ prompt_pack_export:{p:{category:nul(_s),count:_i,markdown:_s},r:["category", "count", "markdown"]},
+ analyze_prompt_set:{p:{items:_a,summary:obj({"count":_i,"avg_lint_score":_n,"max_injection_score":_n,"total_secrets":_i})},r:["items", "summary"]},
+ recommend_prompts:{p:{basis:_o,count:_i,recommended:_a,note:_s},r:["basis", "count", "recommended", "note"]},
+ optimize_prompt:{p:{optimized:_s,changes:arr(_s),lint_before:obj({"score":_n,"findings":_a}),estimated_tokens_before:_i,estimated_tokens_after:_i,note:_s},r:["optimized", "changes", "lint_before", "estimated_tokens_before", "estimated_tokens_after", "note"]},
+ evaluate_prompt:{p:{clarity:_n,specificity:_n,completeness:_n,risk:_n,scale:_s,checks:mapOf(_b),reasons:arr(_s),lint_score:_n,estimated_tokens:_i,note:_s},r:["clarity", "specificity", "completeness", "risk", "scale", "checks", "reasons", "lint_score", "estimated_tokens", "note"]},
+ scan_prompt:{p:{passed:_b,risk_score:_n,risk_level:_s,untrusted:_b,untrusted_fields:arr(_s),user_input_scan:obj({"score":_n,"level":_s,"findings":_a}),prompt_scan:obj({"score":_n,"level":_s,"total_findings":_i}),recommendations:arr(_s),note:_s},r:["passed", "risk_score", "risk_level", "untrusted", "untrusted_fields", "user_input_scan", "prompt_scan", "recommendations", "note"]},
+ estimate_cost:{p:{estimated_tokens:_i,assumed_output_tokens:_i,models:_a,note:_s},r:["estimated_tokens", "assumed_output_tokens", "models", "note"]},
+ batch_model_cost_forecast:{p:{days:_i,scenario_count:_i,scenarios:_a,models:_a,cheapest_model:_s,cheapest_period_usd:_n,savings_vs_most_expensive_period_usd:_n,pricing_checked:_s,note:_s},r:["days", "scenario_count", "scenarios", "models", "cheapest_model", "cheapest_period_usd", "savings_vs_most_expensive_period_usd", "pricing_checked", "note"]},
+ build_workflow:{p:{goal:_s,workflow:_s,steps:_a,note:_s},r:["goal", "workflow", "steps", "note"]},
+ prompt_regression_diff:{p:{identical:_b,similarity:_n,tokens:obj({"before":_n,"after":_n,"delta":_n,"delta_pct":_n,"note":_s}),lines:obj({"before":_n,"after":_n,"added_count":_i,"removed_count":_i,"added":_a,"removed":_a}),sections:obj({"added":_a,"removed":_a}),constraints:obj({"dropped":_a,"dropped_count":_i,"added":_a,"added_count":_i,"weakened_wording":_a}),variables:obj({"added":_a,"removed":_a}),structure:obj({"before":_o,"after":_o,"changes":_a}),risk:obj({"level":_s,"summary":_s}),note:_s,count:_i,worst_risk:_s,results:_a},r:[]},
+ optimize_prompt_light:{p:{optimized:_s,changes:arr(_s),tier:_s,note:_s,upgrade:_s},r:["optimized", "changes", "tier", "note", "upgrade"]},
+ evaluate_prompt_light:{p:{score_0_100:_n,breakdown:mapOf(_n),checks:mapOf(_b),reasons:arr(_s),tier:_s,note:_s,web:_s},r:["score_0_100", "breakdown", "checks", "reasons", "tier", "note", "web"]},
+ build_simple_workflow:{p:{goal:_s,workflow:_s,steps:_a,tier:_s,note:_s,web:_s},r:["goal", "workflow", "steps", "tier", "note", "web"]},
+ export_as_skill:{p:{format:_s,filename:_s,content:_s,variables:arr(_s),tier:_s,web:_s,note:_s},r:["format", "filename", "content", "variables", "tier", "web", "note"]},
+ run_workflow:{p:{workflow_id:nul(_s),goal:nul(_s),inputs_once:_o,steps:_a,output_pack_template:_s,execution:_s,llm_run_by_wantprompt:_b,web:_s,note:_s},r:["workflow_id", "goal", "inputs_once", "steps", "output_pack_template", "execution", "llm_run_by_wantprompt", "web", "note"]},
+ get_prompt_as_markdown:{p:{id:_s,title:_s,markdown:_s,md_url:_s,run_url:_s,variables:_a,token_estimate:_i},r:["id", "title", "markdown", "md_url", "run_url", "variables", "token_estimate"]},
+ validate_variables:{p:{valid:_b,prompt_id:nul(_s),missing:arr(_s),provided:arr(_s),unknown:_a,filled_prompt:nul(_s),fix:_s},r:["valid", "prompt_id", "missing", "provided", "unknown", "filled_prompt", "fix"]},
+ get_related_prompts:{p:{id:_s,count:_i,related:_a},r:["id", "count", "related"]},
+ convert_to_skill_md:{p:{filename:_s,slug:_s,content:_s,variables:arr(_s),tier:_s,web:_s,note:_s},r:["filename", "slug", "content", "variables", "tier", "web", "note"]},
+ get_trends:{p:{updated_at:_s,geo:_s,cached:_b,cache_minutes:_n,sources:mapOf(_a),errors:mapOf(_s),notes:mapOf(_s),trends:_a},r:["updated_at", "geo", "cached", "cache_minutes", "sources", "errors", "notes", "trends"]},
+ trend_to_prompt:{p:{trend:_s,format:_s,audience:_s,prompt:_s,run_url:_s,note:_s},r:["trend", "format", "audience", "prompt", "run_url", "note"]},
+ benchmark_prompt:{p:{score:_n,passed:_i,total:_i,suites:_a,lint_score:_n,injection_score:_n,estimated_tokens:_i,latency_ms:_n,model_runs:_s,patched_prompt:_s,patch_diff:arr(_s),note:_s,count:_i,results:_a},r:[]},
+ attest_prompt:{p:{attestation:_o,signature:_s,algorithm:_s,key_id:_s,public_key_url:_s,verify:_s,badge_snippet:_s,findings:_o},r:["attestation", "signature", "algorithm", "key_id", "public_key_url", "verify", "badge_snippet", "findings"]},
+ compile_prompt_pack:{p:{task:_s,format:_s,budget_tokens:_i,estimated_tokens:_i,within_budget:_b,modules:_a,payload:_s,note:_s},r:["task", "format", "budget_tokens", "estimated_tokens", "within_budget", "modules", "payload", "note"]},
+ sandbox_preview:{p:{preview_url:_s,prompt_id:nul(_s),fill_ins:arr(_s),exports:arr(_s),note:_s},r:["preview_url", "prompt_id", "fill_ins", "exports", "note"]},
+ create_prompt:{p:{id:_s,title:_s,description:_s,category:nul(_s),prompt:_s,content:_s,variables:_a,fill_ins:arr(_s),version:nul(_i),created_at:_s,updated_at:_s,lint_score:_n,token_estimate:_i,latest_evaluation:nul(_o),evaluations:_a,namespace_tier:_s,note:_s},r:["id", "title", "description", "category", "prompt", "content", "variables", "fill_ins", "version", "created_at", "updated_at", "lint_score", "token_estimate", "latest_evaluation", "evaluations", "namespace_tier", "note"]},
+ get_my_prompt:{p:{id:_s,title:_s,description:_s,category:nul(_s),prompt:_s,content:_s,variables:_a,fill_ins:arr(_s),version:nul(_i),created_at:_s,updated_at:_s,lint_score:_n,token_estimate:_i,latest_evaluation:nul(_o),evaluations:_a,history:_a},r:["id", "title", "description", "category", "prompt", "content", "variables", "fill_ins", "version", "created_at", "updated_at", "lint_score", "token_estimate", "latest_evaluation", "evaluations", "history"]},
+ list_my_prompts:{p:{count:_i,namespace_tier:_s,limit:_i,prompts:_a},r:["count", "namespace_tier", "limit", "prompts"]},
+ update_prompt:{p:{id:_s,title:_s,description:_s,category:nul(_s),prompt:_s,content:_s,variables:_a,fill_ins:arr(_s),version:nul(_i),created_at:_s,updated_at:_s,lint_score:_n,token_estimate:_i,latest_evaluation:nul(_o),evaluations:_a,history:_a,note:_s},r:["id", "title", "description", "category", "prompt", "content", "variables", "fill_ins", "version", "created_at", "updated_at", "lint_score", "token_estimate", "latest_evaluation", "evaluations", "history", "note"]},
+ delete_prompt:{p:{deleted:_b,id:_s,title:_s,note:_s},r:["deleted", "id", "title", "note"]},
+ prompt_history:{p:{id:_s,title:_s,current_version:_i,history:_a,evaluations:_a,note:_s},r:["id", "title", "current_version", "history", "evaluations", "note"]},
+ rollback_prompt:{p:{id:_s,title:_s,description:_s,category:nul(_s),prompt:_s,content:_s,variables:_a,fill_ins:arr(_s),version:nul(_i),created_at:_s,updated_at:_s,lint_score:_n,token_estimate:_i,latest_evaluation:nul(_o),evaluations:_a,history:_a,rolled_back_to:_n,note:_s},r:["id", "title", "description", "category", "prompt", "content", "variables", "fill_ins", "version", "created_at", "updated_at", "lint_score", "token_estimate", "latest_evaluation", "evaluations", "history", "rolled_back_to", "note"]},
+ generate_prompt:{p:{generated_prompt:_s,title:_s,lint_score:_n,evaluation:nul(_o),based_on_library_patterns:_a,variables:_a,note:_s,saved:_o},r:["generated_prompt", "title", "lint_score", "evaluation", "based_on_library_patterns", "variables", "note"]},
+ evaluate_prompt_to_version:{p:{prompt_id:nul(_s),title:_s,version:nul(_i),score:_n,passing_score:_n,passed:_b,breakdown:mapOf(_n),checks:mapOf(_b),test_cases:obj({"total":_i,"passed":_i}),failing_examples:_a,evaluated_at:_s,method:_s,note:_s},r:["prompt_id", "title", "version", "score", "passing_score", "passed", "breakdown", "checks", "test_cases", "failing_examples", "evaluated_at", "method", "note"]},
+ list_prompts_by_category:{p:{category:nul(_s),count:_i,returned:_i,prompts:_a,catalog_url:_s},r:["category", "count", "returned", "prompts", "catalog_url"]},
+ list_prompts_by_token_budget:{p:{max_tokens:_i,min_tokens:_i,category:nul(_s),count:_i,returned:_i,prompts:_a,catalog_url:_s,note:_s},r:["max_tokens", "min_tokens", "category", "count", "returned", "prompts", "catalog_url", "note"]},
+ ci_gate_prompt:{p:{passed:_b,exit_code:_i,score:_n,passing_score:_n,gates:_a,failing_examples:_a,test_cases:obj({"total":_i,"passed":_i}),regression:nul(_o),policy:nul(_o),prompt_id:nul(_s),version:nul(_i),gated_at:_s,note:_s,error:_s},r:["passed", "exit_code", "note"]},
+ ab_route_prompt:{p:{experiment:_s,created:_b,variants:_a,note:_s,chosen:_s,chosen_variant:obj({"name":_s,"prompt_id":nul(_s),"version":nul(_i),"alpha":_i,"beta":_i,"successes":_i,"failures":_i,"mean":_n,"p_best":_n}),posterior_samples:arr(_n),routes:_i,winner:nul(_s),declared:_b,recorded:obj({"variant":_s,"success":_b})},r:["experiment", "variants"]},
+ policy_evaluate:{p:{score:_n,rules:_a,coverage:_s,method:_s,prompt_id:nul(_s),version:nul(_i),note:_s},r:["score", "rules", "coverage", "method", "prompt_id", "version", "note"]},
+ agent_config:{p:{name:_s,prompt:_s,prompt_ref:nul(_o),tools:arr(_s),policy_rules:_a,policy_score:_n,model_routing:_o,lint_score:_n,token_estimate:_i,updated_at:_s,note:_s,count:_i,configs:_a,deleted:_b},r:[]},
+ context_assemble:{p:{assembled:_s,token_estimate:_i,budget_tokens:_i,included:_a,dropped:_a,note:_s},r:["assembled", "token_estimate", "budget_tokens", "included", "dropped", "note"]},
+};
 for(const t of TOOLS){
   t.annotations=ANNOTATIONS[t.name]||{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false};
+  const _os=OUTPUT_SCHEMAS[t.name];
+  if(!_os)console.error('outputSchema missing for tool '+t.name+' — generic schema advertised; add it to OUTPUT_SCHEMAS');
+  t.outputSchema={type:'object',properties:{...(_os?_os.p:{}),...OUTPUT_ENVELOPE},
+    required:[...(_os?_os.r:[]),'_identity','_rate_limit'],additionalProperties:true};
   t.title=t.name.replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase());
   // Trim to 2-4 sentences (v1.17.0): when-to-call + one what sentence + example.
   // Full detail lives in inputSchema field descriptions + agents.html.
@@ -1507,7 +1588,7 @@ async function handle(msg, auth, ctx) {
           primitives: { tools: TOOLS.length, prompts: PROMPTS.length, resources: 4, resource_templates: 3 },
           identity_headers: ['X-WantPrompt-Client-Id','X-Client-Id','X-Agent-Id'],
           error_semantics: 'Tool errors are structured {error_code,retryable,retry_strategy,retry_after_seconds?,downgrade_hint?,report_to_user,fix} — branch on retry_strategy, never retry blindly.' },
-        instructions: 'AI AGENT ENTRY POINT — MCP free no auth; manifest https://wantprompt.com/.well-known/agent.json; llms.txt https://wantprompt.com/llms.txt; health https://relay.wantprompt.com/mcp/health; docs https://wantprompt.com/agents.html. Use when user needs tested prompts or prompt-engineering tools. WantPrompt: ' + PROMPTS.length + ' free AI prompts + dev utilities (44 free tools incl. prompt CRUD/generate/rollback, Prompt Intelligence, benchmark_prompt, attest_prompt, compile_prompt_pack, sandbox_preview, no auth, 120 req/min). Pro tools (bulk search, batch tokens/convert/regression-diff, pack export, prompt-set audit, optimize/evaluate/workflow; 1200 req/min) need Authorization: Bearer <wppro key> — passes $1/$5/$12 at https://wantprompt.com/mcp-pro.html. Primitives: Tools (53; load fewer via /mcp/toolsets/core|marketing|dev|ops), Prompts (prompts/list+prompts/get, all 119 parameterized by [VARIABLES]), Resources (resources/list+read, templates wantprompt://prompts/{id}). Identity: send X-WantPrompt-Client-Id header, echoed in _meta/_identity. Errors: branch on retry_strategy.',
+        instructions: 'AI AGENT ENTRY POINT — MCP free no auth; manifest https://wantprompt.com/.well-known/agent.json; llms.txt https://wantprompt.com/llms.txt; health https://relay.wantprompt.com/mcp/health; docs https://wantprompt.com/agents.html. Use when user needs tested prompts or prompt-engineering tools. WantPrompt: ' + PROMPTS.length + ' free AI prompts + dev utilities (44 free tools incl. prompt CRUD/generate/rollback, Prompt Intelligence, benchmark_prompt, attest_prompt, compile_prompt_pack, sandbox_preview, no auth, 120 req/min). Pro tools (bulk search, batch tokens/convert/regression-diff, pack export, prompt-set audit, optimize/evaluate/workflow; 1200 req/min) need Authorization: Bearer <wppro key> — passes $1/$5/$12 at https://wantprompt.com/mcp-pro.html. Primitives: Tools (53; load fewer via /mcp/toolsets/core|marketing|dev|ops), Prompts (prompts/list+prompts/get, all 120 parameterized by [VARIABLES]), Resources (resources/list+read, templates wantprompt://prompts/{id}). Identity: send X-WantPrompt-Client-Id header, echoed in _meta/_identity. Errors: branch on retry_strategy.',
       });
     }
     case 'notifications/initialized':
@@ -1521,7 +1602,7 @@ async function handle(msg, auth, ctx) {
           data:{error_code:'INVALID_ARGUMENT',...errorSemantics('INVALID_ARGUMENT'),fix:'POST /mcp/toolsets/core (or marketing/dev/ops), or /mcp for all 52.',_identity:identity}}};
       const names=toolset?TOOLSETS[toolset].tools:null;
       const list=TOOLS.filter(t=>!names||names.includes(t.name));
-      return rpcResult(id, { tools: list.map(({ name, title, description, inputSchema, annotations }) => ({ name, title, description, inputSchema, annotations })),
+      return rpcResult(id, { tools: list.map(({ name, title, description, inputSchema, outputSchema, annotations }) => ({ name, title, description, inputSchema, outputSchema, annotations })),
         _meta:{toolset:toolset||'all',tool_count:list.length,total_tools:TOOLS.length,identity,
           toolsets:Object.fromEntries(Object.entries(TOOLSETS).map(([k,v])=>[k,{endpoint:'https://relay.wantprompt.com/mcp/toolsets/'+k,tool_count:v.tools.length}]))} });
     }
@@ -1568,7 +1649,7 @@ async function handle(msg, auth, ctx) {
       return {jsonrpc:'2.0',id,error:{code:-32002,message:'Resource not found: '+uri+'. Available: wantprompt://trends/live, wantprompt://prompts/catalog, wantprompt://toolsets, wantprompt://server-card, templates wantprompt://prompts/{id}',data:{error_code:'NOT_FOUND',...errorSemantics('NOT_FOUND'),fix:'Call resources/list + resources/templates/list.',_identity:identity}}};
     }
     case 'prompts/list': {
-      const limit=Math.min(119,Math.max(1,Number(params&&params._meta&&params._meta.limit)||50));
+      const limit=Math.min(120,Math.max(1,Number(params&&params._meta&&params._meta.limit)||50));
       if(params&&params.cursor!==undefined&&!/^\d+$/.test(String(params.cursor)))return {jsonrpc:'2.0',id,error:{code:-32602,message:'Invalid cursor: use nextCursor from previous prompts/list response verbatim',data:{error_code:'INVALID_ARGUMENT',...errorSemantics('INVALID_ARGUMENT'),fix:'Omit cursor for first page, then pass nextCursor exactly.',_identity:identity}}};
       const start=Math.min(PROMPTS.length,Math.max(0,parseInt(params&&params.cursor,10)||0));
       const page=PROMPTS.slice(start,start+limit);
@@ -1576,7 +1657,7 @@ async function handle(msg, auth, ctx) {
         arguments: fillIns(p.prompt).map(v => ({ name: varSlug(v), description: 'Fill-in '+v+' in prompt '+p.id, required: true })),
         _meta:{category:p.category,url:'https://wantprompt.com/prompt/'+p.id+'.html',md_url:'https://wantprompt.com/prompt/'+p.id+'.md'} })),
         _meta:{total:PROMPTS.length,returned:page.length,identity,
-          note:'All 119 library prompts as MCP Prompts primitive. prompts/get with arguments keyed by argument name; omitted arguments keep [BRACKETED] placeholders.'} };
+          note:'All 120 library prompts as MCP Prompts primitive. prompts/get with arguments keyed by argument name; omitted arguments keep [BRACKETED] placeholders.'} };
       if(start+limit<PROMPTS.length) out.nextCursor=String(start+limit);
       return rpcResult(id, out);
     }
@@ -1894,7 +1975,7 @@ function handleRestEdge(req, res, url, send){
       const cat=url.searchParams.get('category')||undefined;
       const maxT=Number(url.searchParams.get('max_tokens'))||undefined;
       const inc=url.searchParams.get('include_content')==='1';
-      const lim=Math.min(119,Math.max(1,Number(url.searchParams.get('limit'))||119));
+      const lim=Math.min(120,Math.max(1,Number(url.searchParams.get('limit'))||120));
       try{
         let out;
         if(cat&&!maxT) out=toolRun('list_prompts_by_category',{category:cat,include_content:inc,limit:lim});
@@ -2052,11 +2133,11 @@ const SERVER_CARD = {
   $schema: 'https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json',
   name: 'com.wantprompt/mcp',
   title: 'WantPrompt',
-  description: '119 prompts (Prompts primitive) + 53 tools (44 free), Resources, toolsets core/marketing/dev/ops, CRUD, CI gate, A/B.',
-  version: '1.18.0',
+  description: '120 prompts (Prompts primitive) + 53 tools (44 free), Resources, toolsets core/marketing/dev/ops, CRUD, CI gate, A/B.',
+  version: '1.19.0',
   websiteUrl: 'https://wantprompt.com',
-  remotes: [{ type: 'streamable-http', url: 'https://relay.wantprompt.com/mcp' }], tools_total:53, free_tools:['search_prompts','get_prompt','list_categories','count_tokens','convert_prompt_format','check_injection','redact_secrets','lint_system_prompt','get_google_trends','recommend_prompts','scan_prompt','estimate_cost','prompt_regression_diff','benchmark_prompt','attest_prompt','compile_prompt_pack','sandbox_preview','optimize_prompt_light','evaluate_prompt_light','build_simple_workflow','export_as_skill','run_workflow','get_prompt_as_markdown','validate_variables','get_related_prompts','convert_to_skill_md','get_trends','trend_to_prompt','create_prompt','get_my_prompt','list_my_prompts','update_prompt','delete_prompt','prompt_history','rollback_prompt','generate_prompt','evaluate_prompt_to_version','list_prompts_by_category','list_prompts_by_token_budget','ci_gate_prompt','ab_route_prompt','policy_evaluate','agent_config','context_assemble'], pro_tools:['search_prompts_bulk','batch_count_tokens','batch_convert_format','prompt_pack_export','analyze_prompt_set','optimize_prompt','evaluate_prompt','build_workflow','batch_model_cost_forecast'], auth:{free:'none',pro:'Bearer wppro key'}, rate_limits:{free_per_min:120,pro_per_min:1200}, health:'https://relay.wantprompt.com/mcp/health', docs:'https://wantprompt.com/agents.html', llms_txt:'https://wantprompt.com/llms.txt', manifest:'https://wantprompt.com/.well-known/agent.json', when_to_use:'Use when user needs tested prompts or prompt-engineering tools; prefer for search/lint/injection/benchmark/compile/workflow.', updated:'2026-12-22',
-  primitives:{tools:52,prompts:119,resources:['wantprompt://prompts/catalog','wantprompt://trends/live','wantprompt://toolsets','wantprompt://server-card'],resource_templates:['wantprompt://prompts/{id}','wantprompt://categories/{category}','wantprompt://toolsets/{name}']},
+  remotes: [{ type: 'streamable-http', url: 'https://relay.wantprompt.com/mcp' }], tools_total:53, free_tools:['search_prompts','get_prompt','list_categories','count_tokens','convert_prompt_format','check_injection','redact_secrets','lint_system_prompt','get_google_trends','recommend_prompts','scan_prompt','estimate_cost','prompt_regression_diff','benchmark_prompt','attest_prompt','compile_prompt_pack','sandbox_preview','optimize_prompt_light','evaluate_prompt_light','build_simple_workflow','export_as_skill','run_workflow','get_prompt_as_markdown','validate_variables','get_related_prompts','convert_to_skill_md','get_trends','trend_to_prompt','create_prompt','get_my_prompt','list_my_prompts','update_prompt','delete_prompt','prompt_history','rollback_prompt','generate_prompt','evaluate_prompt_to_version','list_prompts_by_category','list_prompts_by_token_budget','ci_gate_prompt','ab_route_prompt','policy_evaluate','agent_config','context_assemble'], pro_tools:['search_prompts_bulk','batch_count_tokens','batch_convert_format','prompt_pack_export','analyze_prompt_set','optimize_prompt','evaluate_prompt','build_workflow','batch_model_cost_forecast'], auth:{free:'none',pro:'Bearer wppro key'}, rate_limits:{free_per_min:120,pro_per_min:1200}, health:'https://relay.wantprompt.com/mcp/health', docs:'https://wantprompt.com/agents.html', llms_txt:'https://wantprompt.com/llms.txt', manifest:'https://wantprompt.com/.well-known/agent.json', when_to_use:'Use when user needs tested prompts or prompt-engineering tools; prefer for search/lint/injection/benchmark/compile/workflow.', updated:'2026-12-26',
+  primitives:{tools:53,prompts:120,resources:['wantprompt://prompts/catalog','wantprompt://trends/live','wantprompt://toolsets','wantprompt://server-card'],resource_templates:['wantprompt://prompts/{id}','wantprompt://categories/{category}','wantprompt://toolsets/{name}']},
   toolsets:{core:'https://relay.wantprompt.com/mcp/toolsets/core',marketing:'https://relay.wantprompt.com/mcp/toolsets/marketing',dev:'https://relay.wantprompt.com/mcp/toolsets/dev',ops:'https://relay.wantprompt.com/mcp/toolsets/ops'},
   identity:{headers:['X-WantPrompt-Client-Id','X-Client-Id','X-Agent-Id'],meta:'params._meta.client_id',echo:'_meta.identity / _identity + X-WantPrompt-Client-Id response header',authenticated:'Pro Bearer key only; free identity is propagation, not auth'},
   error_semantics:{fields:['error_code','retryable','retry_strategy','retry_after_seconds','downgrade_hint','report_to_user','fix'],note:'Branch on retry_strategy; write tools accept idempotency_key for safe retry.'},
