@@ -913,8 +913,19 @@ const OPS_TOOLS=[
        note:'Config bundle only — WantPrompt stores/validates it; your runtime enforces routing/policy.'};
      nsObj.configs[name]=cfg; saveUserPrompts(s.db);
      return cfg; } },
- { name:'context_assemble', description:'Assemble an agent context package under a token budget: system prompt (yours/public/text) + goal + memory items + documents (priority-ordered, delimited as untrusted data) + tool list + policy lines. Returns assembled text, token estimate, included/dropped items. Deterministic truncation, no LLM summarization.',
-   inputSchema:{type:'object',properties:{client_id:{type:'string'},id:{type:'string'},prompt_id:{type:'string'},prompt:{type:'string'},goal:{type:'string'},memory:{type:'array'},documents:{type:'array'},tools:{type:'array'},policy:{type:'array'},budget_tokens:{type:'integer'},token_budget:{type:'integer',description:'Alias for budget_tokens'}}},
+ { name:'context_assemble', description:'Assemble an agent context package under a token budget: system prompt + goal + policy + tool list + memory + documents (priority-ordered, delimited as untrusted data). Over budget, parts drop in reverse priority (documents first, then memory, tools, policy, goal; system prompt last) and an oversized document is truncated to fit when room allows — no LLM summarization. Returns {assembled, token_estimate, budget_tokens, included:[{label,tokens}], dropped:[{label,tokens,reason}], note}.',
+   inputSchema:{type:'object',properties:{
+     client_id:{type:'string',description:'Your anonymous namespace id (treat like a password); needed only to resolve id to one of your private prompts'},
+     id:{type:'string',description:'Prompt id to use as the system prompt: a public library id (e.g. b7) or your private u_... id (needs client_id or Pro key)'},
+     prompt_id:{type:'string',description:'Alias for id'},
+     prompt:{type:'string',description:'Raw system-prompt text, used instead of id/prompt_id'},
+     goal:{type:'string',description:'The task goal, included after the system prompt (truncated to 2000 chars)'},
+     memory:{type:'array',description:'Memory items as strings, max 50, each truncated to 2000 chars, dropped lowest-last when over budget',items:{type:'string',description:'One memory fact as a plain string'}},
+     documents:{type:'array',description:'Documents to include, max 20, sorted by priority descending and delimited as untrusted data',items:{type:'object',description:'One document',properties:{title:{type:'string',description:'Document title shown in its heading (default doc0, doc1, ...)'},text:{type:'string',description:'Document body text (max 50000 chars); content is accepted as an alias'},content:{type:'string',description:'Alias for text'},priority:{type:'number',description:'Higher is kept first when over budget (default 0)'}}}},
+     tools:{type:'array',description:'Tool names available to the agent, max 52, listed after policy',items:{type:'string',description:'One tool name'}},
+     policy:{type:'array',description:'Policy lines, max 20, included before tools and memory',items:{type:'string',description:'One policy rule as a plain string'}},
+     budget_tokens:{type:'integer',description:'Token budget for the assembled package (default 4000, min 10, max 200000; heuristic tokens)'},
+     token_budget:{type:'integer',description:'Alias for budget_tokens'}}},
    run(a,auth){ const budget=Math.min(200000,Math.max(10,Number(a.budget_tokens??a.token_budget)||4000));
      let system='';
      if(a.id||a.prompt_id||a.prompt)system=resolveText(a,auth).text;
@@ -1059,8 +1070,13 @@ const CRUD_TOOLS = [
      return {category:match[0].category,count:match.length,returned:Math.min(limit,match.length),
        prompts:match.slice(0,limit).map(p=>catalogEntry(p,a.include_content)),
        catalog_url:'https://relay.wantprompt.com/mcp/api/v1/catalog?category='+encodeURIComponent(match[0].category)}; } },
- { name:'list_prompts_by_token_budget', description:'Bulk catalog pull: ALL public prompts whose estimated token count fits max_tokens (optional category/min_tokens), sorted smallest first. include_content for full text. Token counts are heuristic estimates.',
-   inputSchema:{type:'object',properties:{max_tokens:{type:'integer'},min_tokens:{type:'integer'},category:{type:'string'},include_content:{type:'boolean'},limit:{type:'integer'}},required:['max_tokens']},
+ { name:'list_prompts_by_token_budget', description:'Bulk catalog pull: ALL public prompts whose estimated token count fits max_tokens (optional category/min_tokens), sorted smallest first. No cursor pagination: limit caps how many return (default 120 = whole library, max 120) and count vs returned shows if any were cut — narrow max_tokens/min_tokens/category to page through subsets. Token counts are heuristic estimates.',
+   inputSchema:{type:'object',properties:{
+     max_tokens:{type:'integer',description:'Required. Only prompts estimated at or under this many tokens are returned'},
+     min_tokens:{type:'integer',description:'Optional lower bound on estimated tokens (default 0)'},
+     category:{type:'string',description:'Optional exact category filter: Writing, Marketing, Business, Coding, Images, Productivity, Learning, Fun'},
+     include_content:{type:'boolean',description:'Default false: entries carry id/title/category/desc/token_estimate only. True adds the full prompt text and variables to each entry'},
+     limit:{type:'integer',description:'Max entries returned (default 120, min 1, max 120); no cursor — see count vs returned'}},required:['max_tokens']},
    run(a){ const max=Math.max(1,Number(a.max_tokens)||0); if(!max)throw toolError('max_tokens must be a positive integer');
      const min=Math.max(0,Number(a.min_tokens)||0);
      let match=PROMPTS.map(p=>({p,t:L.estimateTokens(p.prompt)})).filter(x=>x.t<=max&&x.t>=min);
@@ -1277,8 +1293,8 @@ const TOOLS = [
   { name:'estimate_cost', description:'Prompt Intelligence: estimate prompt tokens + USD cost per model (Claude 5.6 verified Dec 22, 2026, labeled estimate).',
     inputSchema:{type:'object',properties:{prompt:{type:'string'},model:{type:'string'},output_tokens:{type:'integer'}},required:['prompt']},
     run(a){return pilEstimate(a);} },
-  { name:'batch_model_cost_forecast', pro:true, description:'[Pro] Forecast USD cost for 1-50 prompt scenarios across models: per-call/day/period, cheapest model, savings. Includes Claude Opus 5.6 and Sonnet 5.6 pricing verified Dec 22, 2026.',
-    inputSchema:{type:'object',properties:{scenarios:{type:'array',description:'1-50 {label?,prompt?|text?|input_tokens?,output_tokens?,calls_per_day?,cache_hit_rate? (0-1 or %),cached_input_tokens?}',items:{type:'object',properties:{label:{type:'string'},prompt:{type:'string'},text:{type:'string'},input_tokens:{type:'number'},output_tokens:{type:'number'},calls_per_day:{type:'number'},calls:{type:'number'},cache_hit_rate:{type:'number'},cached_input_tokens:{type:'number'}}}},days:{type:'integer',description:'Forecast period days, default 30, max 365'},output_tokens:{type:'integer',description:'Default output tokens/call, default 500'},calls_per_day:{type:'number',description:'Default calls/day/scenario, default 1000'},models:{type:'array',items:{type:'string'},description:'Optional exact model names to include'}},required:['scenarios']},
+  { name:'batch_model_cost_forecast', pro:true, description:'Forecast USD cost for 1-50 prompt scenarios across models: per-call/day/period, cheapest model, savings. Use estimate_cost for a single prompt call; use this for 1-50 scenario monthly spend forecasts. Pricing: list prices (Claude Opus 5.6 / Sonnet 5.6 verified Dec 22, 2026, others Dec 8, 2026), heuristic tokens, cache reads at listed cache price, no cache-write premium or batch discounts; an unknown model name in models errors with the valid list instead of silently substituting.',
+    inputSchema:{type:'object',properties:{scenarios:{type:'array',description:'1-50 {label?,prompt?|text?|input_tokens?,output_tokens?,calls_per_day?,cache_hit_rate? (0-1 or %),cached_input_tokens?}',items:{type:'object',description:'One scenario',properties:{label:{type:'string',description:'Scenario name echoed in results'},prompt:{type:'string',description:'Prompt text to token-estimate (or give input_tokens)'},text:{type:'string',description:'Alias for prompt'},input_tokens:{type:'number',description:'Input tokens per call, instead of prompt text'},output_tokens:{type:'number',description:'Output tokens per call (default: top-level output_tokens, else 500)'},calls_per_day:{type:'number',description:'Calls per day (default: top-level calls_per_day, else 1000)'},calls:{type:'number',description:'Alias for calls_per_day'},cache_hit_rate:{type:'number',description:'Share of input tokens served from cache, 0-1 or percent'},cached_input_tokens:{type:'number',description:'Cached input tokens per call, overrides cache_hit_rate'}}}},days:{type:'integer',description:'Forecast period days, default 30, max 365'},output_tokens:{type:'integer',description:'Default output tokens/call, default 500'},calls_per_day:{type:'number',description:'Default calls/day/scenario, default 1000'},models:{type:'array',items:{type:'string'},description:'Optional exact model names to include'}},required:['scenarios']},
     run(a){return pilBatchForecast(a);} },
   { name:'build_workflow', pro:true, description:'[Pro] Prompt Intelligence: turn a goal into a chained workflow (research→outline→draft→edit→ship style) mapped to real library prompts.',
     inputSchema:{type:'object',properties:{goal:{type:'string'}},required:['goal']},
@@ -1532,12 +1548,15 @@ for(const t of TOOLS){
   // Trim to 2-4 sentences (v1.17.0): when-to-call + one what sentence + example.
   // Full detail lives in inputSchema field descriptions + agents.html.
   let desc=String(t.description||'').replace(/\s*Example:[\s\S]*$/,'').replace(/\s*Limitations:[\s\S]*$/,'').trim();
-  const when=WHEN_TO_CALL[t.name]||'';
+  let when=(WHEN_TO_CALL[t.name]||'').replace(/^\[Pro\]\s*/,'');
   if(when&&desc.startsWith(when))desc=desc.slice(when.length).trim();
-  const first=(desc.match(/^[^.!?]+[.!?]/)||[desc])[0].trim();
+  desc=desc.replace(/^\[Pro\]\s*/,'');
+  const DETAIL_TOOLS=['context_assemble','list_prompts_by_token_budget','batch_model_cost_forecast'];
+  const first=DETAIL_TOOLS.includes(t.name)?desc:(desc.match(/^[^.!?]+[.!?]/)||[desc])[0].trim();
   const pro=t.pro?'[Pro] ':'';
   t.description=(pro+when+(when?' ':'')+first).trim();
-  if(t.description.length>300){const cut=t.description.slice(0,300);const br=Math.max(cut.lastIndexOf(';'),cut.lastIndexOf(' —'),cut.lastIndexOf(','));t.description=(br>160?cut.slice(0,br):cut.slice(0,cut.lastIndexOf(' '))).trim();}
+  const descLimit=DETAIL_TOOLS.includes(t.name)?900:300;
+  if(t.description.length>descLimit){const cut=t.description.slice(0,descLimit);const br=Math.max(cut.lastIndexOf(';'),cut.lastIndexOf(' —'),cut.lastIndexOf(','));t.description=(br>160?cut.slice(0,br):cut.slice(0,cut.lastIndexOf(' '))).trim();}
   t.description=t.description.replace(/\s*\([^)]*$/,'').replace(/\s*\(e\.$/,'').trim();
   if(!/[.!?]$/.test(t.description))t.description+='.';
   t.description+=' Example: '+(TOOL_EXAMPLES[t.name]||'{}')+'.';

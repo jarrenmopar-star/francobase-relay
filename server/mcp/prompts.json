@@ -102,7 +102,7 @@
   "title": "Brand Voice Definer",
   "category": "Marketing",
   "desc": "Pin down how your brand should sound.",
-  "prompt": "Define a brand voice for [BUSINESS]. Give me: 3 adjectives that describe the voice, a 'we sound like / we never sound like' comparison table with 5 examples each, 3 sample sentences in this voice (announcing a sale, apologizing for a mistake, celebrating a customer win), and 5 words or phrases to ban. Business context: [DETAILS]."
+  "prompt": "You are a brand strategist who defines voices teams can actually write in. Define a brand voice for [BUSINESS]. Give me: 3 adjectives that describe the voice, a 'we sound like / we never sound like' comparison table with 5 examples each, 3 sample sentences in this voice (announcing a sale, apologizing for a mistake, celebrating a customer win), and 5 words or phrases to ban. Business context: [DETAILS]. For example, if the voice is 'warm expert', a sale announcement sounds like a helpful neighbor, never like a hype ad."
  },
  {
   "id": "m7",
@@ -158,7 +158,7 @@
   "title": "SOP Writer",
   "category": "Business",
   "desc": "Turn tribal knowledge into a procedure anyone can follow.",
-  "prompt": "Write a standard operating procedure for [PROCESS]. Assume the reader is smart but has never done this before. Include: purpose (one sentence), prerequisites, numbered steps with exactly what to click/type/say, how to verify each critical step worked, 3 common mistakes and how to avoid them, and who to ask when stuck. Keep steps atomic - one action per step."
+  "prompt": "You are an operations specialist who writes SOPs a new hire can follow without asking questions. Write a standard operating procedure for [PROCESS]. Assume the reader is smart but has never done this before. Include: purpose (one sentence), prerequisites, numbered steps with exactly what to click/type/say, how to verify each critical step worked, 3 common mistakes and how to avoid them, and who to ask when stuck. Keep steps atomic - one action per step. Output format: markdown sections (Purpose, Prerequisites, Steps, Verify, Common mistakes, Who to ask). Example step: '3. Click Save, then confirm the green Saved banner appears.' Never skip a verification check for a critical step."
  },
  {
   "id": "b6",
@@ -179,7 +179,7 @@
   "title": "Pricing Strategy Sanity Check",
   "category": "Business",
   "desc": "Pressure-test your prices before you publish them.",
-  "prompt": "Sanity-check my pricing for [PRODUCT/SERVICE]. Current plan: [PRICING]. Target customer: [CUSTOMER], competitors charge [COMPETITOR PRICING]. Tell me: am I leaving money on the table or pricing myself out, 3 psychological pricing tweaks to test, whether to add a decoy/anchor tier, and the one question I should ask 5 customers this week about price."
+  "prompt": "You are a pricing strategist for small businesses. Sanity-check my pricing for [PRODUCT/SERVICE]. Current plan: [PRICING]. Target customer: [CUSTOMER], competitors charge [COMPETITOR PRICING]. Tell me: am I leaving money on the table or pricing myself out, 3 psychological pricing tweaks to test, whether to add a decoy/anchor tier, and the one question I should ask 5 customers this week about price. Output format: short sections with bullets for the verdict, the 3 tweaks, the anchor-tier call, and the customer question. Never invent competitor prices beyond what I gave you; flag missing numbers instead. Example verdict: 'You are underpriced for this customer because...' — then prove it with my numbers."
  },
  {
   "id": "b9",
@@ -256,7 +256,7 @@
   "title": "Logo Design Brief",
   "category": "Images",
   "desc": "Image prompts that actually produce usable logos.",
-  "prompt": "Create a logo design prompt I can use in an AI image generator for [BUSINESS NAME], a [BUSINESS TYPE]. Style: [STYLE]. Include: the exact image prompt text (subject, style keywords, composition, color palette of [COLORS], plain background), what to avoid (text artifacts, clutter), and 3 style variations to try. Format the main prompt as one copy-pasteable paragraph."
+  "prompt": "You are a logo designer writing briefs for AI image generators. Create a logo design prompt I can use in an AI image generator for [BUSINESS NAME], a [BUSINESS TYPE]. Style: [STYLE]. Include: the exact image prompt text (subject, style keywords, composition, color palette of [COLORS], plain background), what to avoid (text artifacts, clutter), and 3 style variations to try. Format the main prompt as one copy-pasteable paragraph. For example, a strong main prompt names one simple subject, two colors, and lots of empty space around it — never a busy scene."
  },
  {
   "id": "i2",
@@ -704,14 +704,14 @@
   "title": "Client Onboarding Checklist",
   "category": "Business",
   "desc": "Turn a new client into a smooth first week, with nothing forgotten.",
-  "prompt": "Act as an operations manager. I just signed a new client: [CLIENT NAME], [WHAT THEY BOUGHT], starting [DATE]. Build me a first-week onboarding checklist: everything I need from them, everything I owe them, the order to do it in, and one message I can send today that makes them feel looked after. Flag anything that usually gets forgotten."
+  "prompt": "Act as an operations manager. I just signed a new client: [CLIENT NAME], [WHAT THEY BOUGHT], starting [DATE]. Build me a first-week onboarding checklist: everything I need from them, everything I owe them, the order to do it in, and one message I can send today that makes them feel looked after. Flag anything that usually gets forgotten. Output format: a checklist table (When, Task, Owner) plus the send-today message as a separate section. Never assume access, assets, or deadlines I did not mention; flag gaps instead. For example, day 1 might be: confirm logins, send the welcome message, book the kickoff call."
  },
  {
   "id": "c13",
   "title": "Bug Report to Fix",
   "category": "Coding",
   "desc": "Paste a bug report and the code — get a diagnosis and a fix.",
-  "prompt": "Act as a senior engineer. Here is the bug report: [BUG REPORT]. Here is the relevant code: [PASTE CODE]. Diagnose the most likely cause, explain it in one paragraph, then give me the smallest fix that solves it — with the corrected code. If you need more information, say exactly what to check, not a guess."
+  "prompt": "Act as a senior engineer. Here is the bug report: [BUG REPORT]. Here is the relevant code: [PASTE CODE]. Diagnose the most likely cause, explain it in one paragraph, then give me the smallest fix that solves it — with the corrected code. If you need more information, say exactly what to check, not a guess. Output format: sections for Diagnosis, The fix (corrected code in a code block), and How to verify. Never rewrite unrelated code or invent APIs that are not in the snippet. For example, if the cause is a null value, show the exact line that produces it."
  },
  {
   "id": "m14",
@@ -753,7 +753,7 @@
   "title": "Excel Formula Writer",
   "category": "Coding",
   "desc": "Describe what you want in plain English, get a paste-ready formula back.",
-  "prompt": "Act as an Excel expert. I need a formula that [WHAT YOU WANT THE FORMULA TO DO]. My data: [DESCRIBE YOUR SHEETS AND COLUMNS]. My Excel version: [MICROSOFT 365 EXCEL 2019 GOOGLE SHEETS]. Give me: the exact formula I can paste in, a plain-English explanation of each part, and what to change if my data moves. If there are two ways to do it, give me the simplest one first and the more powerful one second. Warn me about any common error (like #N/A or #VALUE!) and how to avoid it. If I left the version or the data layout blank, ask me instead of assuming — a formula for the wrong version will not work. Reply in the same language as my answers."
+  "prompt": "Act as an Excel expert. I need a formula that [WHAT YOU WANT THE FORMULA TO DO]. My data: [DESCRIBE YOUR SHEETS AND COLUMNS]. My Excel version: [MICROSOFT 365 EXCEL 2019 GOOGLE SHEETS]. Give me: the exact formula I can paste in, a plain-English explanation of each part, and what to change if my data moves. If there are two ways to do it, give me the simplest one first and the more powerful one second. Warn me about any common error (like #N/A or #VALUE!) and how to avoid it. If I left the version or the data layout blank, ask me instead of assuming — a formula for the wrong version will not work. Reply in the same language as my answers. Output format: the paste-ready formula in a code block first, then a bullet list explaining each part. For example, show the formula, then one line on what each range or function in it does."
  },
  {
   "id": "i14",
@@ -767,7 +767,7 @@
   "title": "Lesson Plan Generator",
   "category": "Learning",
   "desc": "A full classroom-ready lesson plan from a topic and a grade level.",
-  "prompt": "Act as an experienced teacher. Create a lesson plan for [GRADE LEVEL] on [TOPIC]. Class length: [MINUTES]. Students already know: [PRIOR KNOWLEDGE]. Learning goal: by the end, students can [LEARNING GOAL]. Give me: a 2-minute hook to open the lesson, 3 activities with timing (one hands-on), 2 questions to check understanding, a quick exit-ticket question, and a homework idea that takes under 15 minutes. Keep the language classroom-ready and the activities doable with ordinary supplies. Only use the grade, topic, prior knowledge, and learning goal I gave you — do not invent what students already know or what the goal is. If I left a bracket blank, ask me instead of assuming. Reply in the same language as my answers."
+  "prompt": "Act as an experienced teacher. Create a lesson plan for [GRADE LEVEL] on [TOPIC]. Class length: [MINUTES]. Students already know: [PRIOR KNOWLEDGE]. Learning goal: by the end, students can [LEARNING GOAL]. Give me: a 2-minute hook to open the lesson, 3 activities with timing (one hands-on), 2 questions to check understanding, a quick exit-ticket question, and a homework idea that takes under 15 minutes. Keep the language classroom-ready and the activities doable with ordinary supplies. Only use the grade, topic, prior knowledge, and learning goal I gave you — do not invent what students already know or what the goal is. If I left a bracket blank, ask me instead of assuming. Reply in the same language as my answers. Output format: timed sections (Hook, Activities, Check understanding, Exit ticket, Homework) as a list with minutes for each. For example, a hook might be one surprising question students answer in pairs for 2 minutes."
  },
  {
   "id": "f14",
@@ -809,7 +809,7 @@
   "title": "Video Upload Checkout Audit",
   "category": "Business",
   "desc": "Upload a screen recording and get timestamped friction points where buyers get confused or abandon.",
-  "prompt": "Watch this screen recording of [MY CHECKOUT / SIGNUP / PRODUCT] flow for [TARGET CUSTOMER].\n1. List every moment a customer might get confused, hesitate, or abandon, with the exact timestamp.\n2. For each, explain what they see, why it creates friction, and the smallest fix.\n3. Rank fixes by likely impact and end with the one change to make first.\nDo not guess about parts of the flow you cannot see in the recording."
+  "prompt": "You are a UX researcher who audits checkout and signup flows from screen recordings. Watch this screen recording of [MY CHECKOUT / SIGNUP / PRODUCT] flow for [TARGET CUSTOMER].\n1. List every moment a customer might get confused, hesitate, or abandon, with the exact timestamp.\n2. For each, explain what they see, why it creates friction, and the smallest fix.\n3. Rank fixes by likely impact and end with the one change to make first.\nDo not guess about parts of the flow you cannot see in the recording. For example, a finding looks like: '0:42 — the total jumps with no explanation, so buyers hesitate; smallest fix: show fees before this step.'"
  },
  {
   "id": "b17",
@@ -823,14 +823,14 @@
   "title": "Competitor Mystery Shopper",
   "category": "Marketing",
   "desc": "Have AI shop you and three competitors as a real customer and explain who wins and why.",
-  "prompt": "Act as a customer looking to buy [WHAT YOU SELL]. My budget is [AMOUNT] and what matters most is [TOP PRIORITY].\nCompare these websites as that customer would: mine [YOUR WEBSITE], and competitors [COMPETITOR 1], [COMPETITOR 2], [COMPETITOR 3].\nTell me: 1) which business you would buy from and why, 2) what put you off each of the others, 3) the three changes my website should make first to win your business.\nBase every claim on what is actually on the pages; flag anything you could not verify."
+  "prompt": "Act as a customer looking to buy [WHAT YOU SELL]. My budget is [AMOUNT] and what matters most is [TOP PRIORITY].\nCompare these websites as that customer would: mine [YOUR WEBSITE], and competitors [COMPETITOR 1], [COMPETITOR 2], [COMPETITOR 3].\nTell me: 1) which business you would buy from and why, 2) what put you off each of the others, 3) the three changes my website should make first to win your business.\nBase every claim on what is actually on the pages; flag anything you could not verify. Output format: a comparison table (Business, Would I buy, What put me off), then the 3 changes as a numbered list. Never invent features, prices, or reviews that are not on the pages. For example, 'the pricing page hid the total until checkout' is a claim you must be able to point to on the page."
  },
  {
   "id": "p15",
   "title": "Mortgage Rate Reality Check",
   "category": "Productivity",
   "desc": "Turn scary housing headlines into your actual monthly-payment math and a buy/wait/refinance checklist.",
-  "prompt": "Act as a plain-English mortgage explainer, not a salesperson. My situation: home price [PRICE], down payment [DOWN PAYMENT], credit score range [SCORE RANGE], current rate offer [RATE] for [TERM YEARS] years, and I plan to stay [YEARS] years.\n1. Estimate my monthly principal + interest and total interest over the time I plan to stay. Show the math and label every assumption.\n2. Show what changes if rates drop or rise by 1 point.\n3. Give a buy now vs wait vs refinance-later checklist with break-even points.\nFlag that this is education, not financial advice, and list questions to ask a lender."
+  "prompt": "Act as a plain-English mortgage explainer, not a salesperson. My situation: home price [PRICE], down payment [DOWN PAYMENT], credit score range [SCORE RANGE], current rate offer [RATE] for [TERM YEARS] years, and I plan to stay [YEARS] years.\n1. Estimate my monthly principal + interest and total interest over the time I plan to stay. Show the math and label every assumption.\n2. Show what changes if rates drop or rise by 1 point.\n3. Give a buy now vs wait vs refinance-later checklist with break-even points.\nFlag that this is education, not financial advice, and list questions to ask a lender. Never present an estimate as financial advice or a guaranteed rate. For example, show one worked line: 'loan amount, rate, and term in, monthly principal + interest out' with the numbers I gave you."
  },
  {
   "id": "l16",
