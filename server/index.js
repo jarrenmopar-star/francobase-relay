@@ -23,7 +23,7 @@ const http = require("http");
 const crypto = require("crypto");
 const zlib = require("zlib");
 
-const VERSION = "3.4.0-latency";
+const VERSION = "3.5.0-coldkiller";
 const PORT = Number(process.env.PORT || 8899);
 const TOKEN = process.env.RELAY_TOKEN || "";
 const POLL_HOLD_MS = Number(process.env.RELAY_POLL_HOLD_MS || 50000);
@@ -618,13 +618,26 @@ function mailboxDispatch(req, res, u, ip, bucket, path) {
 
 server.headersTimeout = 15000;
 server.requestTimeout = 120000;
-server.keepAliveTimeout = 5000;
+server.keepAliveTimeout = 65000;
+server.on("connection",s=>{s.setNoDelay(true);s.setKeepAlive(true,30000)});
 server.maxRequestsPerSocket = 1000;
 
 if (mcpEmbed && typeof mcpEmbed.init === 'function') mcpEmbed.init()
-  .then((mode) => { mcpStateMode = mode; console.log("mcp embed ready, state=" + mode); })
+  .then((mode) => { mcpStateMode = mode; console.log("mcp embed ready, state=" + mode); setTimeout(prewarm,500); setInterval(prewarm,240000).unref(); })
   .catch((e) => { mcpStateMode = "failed: " + String(e.message).slice(0,160); console.error("mcp embed init failed, mailbox fallback:", e.message); });
 if (mcpEmbed && typeof mcpEmbed.init !== 'function') mcpStateMode = 'file';
+// Cold-killer: prewarm RPC cache at boot + refresh every 4m so first real
+// user never pays embed compute; external pings (hook + GH Actions) stop
+// Render spin-down. Self-requests go through full cache path.
+function prewarm(){const bodies=[
+ {jsonrpc:"2.0",id:1,method:"tools/list"},
+ {jsonrpc:"2.0",id:1,method:"prompts/list",params:{}},
+ {jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"search_prompts",arguments:{query:"resume",limit:5}}},
+ {jsonrpc:"2.0",id:1,method:"ping"}];
+ bodies.forEach((b,i)=>setTimeout(()=>{const d=JSON.stringify(b);
+  const r=http.request({host:"127.0.0.1",port:PORT,path:"/mcp",method:"POST",
+   headers:{"content-type":"application/json","content-length":Buffer.byteLength(d),"x-prewarm":"1"}},
+   res=>{res.resume()});r.on("error",()=>{});r.end(d)},i*250))}
 server.listen(PORT, () => {
   console.log("francobase-relay v" + VERSION + " listening on " + PORT +
     " (token " + (TOKEN ? "set" : "MISSING — VM leg fail-closed") + ")");
