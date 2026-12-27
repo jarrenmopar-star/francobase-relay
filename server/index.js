@@ -23,7 +23,7 @@ const http = require("http");
 const crypto = require("crypto");
 const zlib = require("zlib");
 
-const VERSION = "3.6.0-security";
+const VERSION = "3.7.0-locker";
 const PORT = Number(process.env.PORT || 8899);
 const TOKEN = process.env.RELAY_TOKEN || "";
 const POLL_HOLD_MS = Number(process.env.RELAY_POLL_HOLD_MS || 50000);
@@ -283,12 +283,38 @@ function healthObj() {
   };
 }
 
+
+// Locker + Governor MVP: neutral agent state, 1h TTL free, monotonic seq.
+const locker=new Map(), gov=new Map();
+function lockerBody(req,cb){const c=[];let n=0;req.on('data',d=>{n+=d.length;if(n>65536)req.destroy();else c.push(d)});req.on('end',()=>{try{cb(JSON.parse(Buffer.concat(c)||'{}'))}catch{cb({})}})}
+function lockerRoute(req,res,path,u){
+ if(path==='/state/ckpt'&&req.method==='POST')return lockerBody(req,b=>{
+  if(!b.task_id||typeof b.seq!=='number')return json(req,res,400,{ok:false,error:'task_id and numeric seq required'});
+  const cur=locker.get(b.task_id);
+  if(cur&&b.seq<=cur.seq)return json(req,res,409,{ok:false,error:'seq must increase',latest_seq:cur.seq});
+  const e={task_id:b.task_id,seq:b.seq,state_sha:b.state_sha||null,blob:b.blob||null,expires:Date.now()+3600000};
+  locker.set(b.task_id,e);json(req,res,200,{ok:true,ckpt_id:b.task_id+':'+b.seq,expires:new Date(e.expires).toISOString()})});
+ if(path==='/state/resume'&&req.method==='GET'){const id=u.searchParams.get('task_id');const e=locker.get(id);
+  if(!e||e.expires<Date.now())return json(req,res,404,{ok:false,error:'no checkpoint (expired or never written)'});
+  const g=gov.get(id);return json(req,res,200,{ok:true,latest_ckpt:e,budget_remaining:g?g.ceiling-g.spent:null})}
+ if(path==='/gov/open'&&req.method==='POST')return lockerBody(req,b=>{
+  if(!b.task_id||!b.ceiling)return json(req,res,400,{ok:false,error:'task_id and ceiling required'});
+  gov.set(b.task_id,{ceiling:b.ceiling,spent:0});json(req,res,200,{ok:true,envelope:{task_id:b.task_id,ceiling:b.ceiling}})});
+ if(path==='/gov/debit'&&req.method==='POST')return lockerBody(req,b=>{
+  const g=gov.get(b.task_id);if(!g)return json(req,res,404,{ok:false,error:'no envelope'});
+  g.spent+=(b.amount||1);
+  if(g.spent>=g.ceiling)return json(req,res,402,{ok:false,error:'budget exhausted',ckpt_id:locker.has(b.task_id)?b.task_id+':'+locker.get(b.task_id).seq:null,resume_hint:'/state/resume?task_id='+b.task_id});
+  json(req,res,200,{ok:true,remaining:g.ceiling-g.spent,warn:g.spent/g.ceiling>=0.9})});
+ return false;
+}
+
 const server = http.createServer((req, res) => {
   let u;
   try { u = new URL(req.url, "http://x"); }
   catch (e) { return json(req, res, 400, { ok: false, error: "bad url" }); }
   const path = u.pathname;
 
+  if(path.startsWith("/state/")||path.startsWith("/gov/")){lockerRoute(req,res,path,u);return}
   if (req.method === "GET" && path === "/health") return json(req, res, 200, healthObj());
   if (req.method === "GET" && path === "/health/deep") {
     const h = healthObj();
