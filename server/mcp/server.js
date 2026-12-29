@@ -140,9 +140,9 @@ function identityOf(req,msg,auth){
 // Endpoints: POST /mcp/toolsets/<name> (virtual MCP server), or
 // POST /mcp?toolset=<name>, header X-WantPrompt-Toolset, params._meta.toolset.
 const TOOLSETS={
- core:{description:'Discover + read prompts, validate variables, count tokens, lint. Start here.',tools:['find_prompt','run_prompt','search_prompts','get_prompt','list_categories','recommend_prompts','get_related_prompts','validate_variables','get_prompt_as_markdown','list_prompts_by_category','list_prompts_by_token_budget','count_tokens','lint_system_prompt']},
+ core:{description:'Discover + read prompts, validate variables, count tokens, lint. Start here.',tools:['find_prompt','run_prompt','search_prompts','get_prompt','list_categories','recommend_prompts','get_related_prompts','validate_variables','get_prompt_as_markdown','list_prompts_by_category','list_prompts_by_token_budget','count_tokens','lint_system_prompt','model_migration_scan']},
  marketing:{description:'Marketing/content: find prompts, trends to prompt, workflows, generate.',tools:['search_prompts','get_prompt','recommend_prompts','get_trends','get_google_trends','trend_to_prompt','run_workflow','build_simple_workflow','generate_prompt','validate_variables','export_as_skill','convert_to_skill_md']},
- dev:{description:'Developer/agent building: safety scan, lint, benchmark, attest, compile, config, policy.',tools:['search_prompts','get_prompt','count_tokens','convert_prompt_format','check_injection','redact_secrets','lint_system_prompt','scan_prompt','benchmark_prompt','attest_prompt','compile_prompt_pack','sandbox_preview','export_as_skill','convert_to_skill_md','context_assemble','agent_config','policy_evaluate','ci_gate_prompt','ab_route_prompt','evaluate_prompt_light','optimize_prompt_light','prompt_regression_diff','estimate_cost']},
+ dev:{description:'Developer/agent building: safety scan, lint, benchmark, attest, compile, config, policy.',tools:['search_prompts','get_prompt','count_tokens','convert_prompt_format','check_injection','redact_secrets','lint_system_prompt','scan_prompt','benchmark_prompt','attest_prompt','compile_prompt_pack','sandbox_preview','export_as_skill','convert_to_skill_md','context_assemble','agent_config','policy_evaluate','ci_gate_prompt','ab_route_prompt','evaluate_prompt_light','optimize_prompt_light','prompt_regression_diff','estimate_cost','model_migration_scan']},
  ops:{description:'Prompt operations: CRUD, version/rollback, evaluate-to-version, CI gate, A/B route.',tools:['create_prompt','get_my_prompt','list_my_prompts','update_prompt','delete_prompt','prompt_history','rollback_prompt','generate_prompt','evaluate_prompt_to_version','ci_gate_prompt','ab_route_prompt','policy_evaluate','agent_config','context_assemble','benchmark_prompt','attest_prompt','compile_prompt_pack','prompt_regression_diff','search_prompts','get_prompt']}};
 function toolsetOf(req,msg,url){
   const path=(url&&url.pathname)||'';
@@ -1090,6 +1090,25 @@ const CRUD_TOOLS = [
 ];
 
 const V19=require('./v19.js')({PROMPTS,L,capText,toolError,fillIns,pilOptimize,tfidfSearch,UPGRADE_URL});
+// Deprecated model snapshot: site/radar.json (fetched 2026-12-28, provider
+// deprecation pages) + known alias retirements. Embedded so the relay embed
+// (which has no site/ tree) scans identically. Refresh from radar.json.
+const DEPRECATED_MODELS=[
+ {model:'Command-R-03-2024',eol:'2025-03-08',successor:'latest Cohere Command model',source:'https://docs.cohere.com/docs/deprecations'},
+ {model:'gpt-4-32k-0314',eol:'2024-06-06',successor:'latest GPT flagship (long-context)',source:'https://platform.openai.com/docs/deprecations'},
+ {model:'gpt-4-0314',eol:'2024-06-13',successor:'latest GPT flagship',source:'https://platform.openai.com/docs/deprecations'},
+ {model:'claude-mythos-preview',eol:'2026-06-09',successor:'latest Claude flagship',source:'https://docs.anthropic.com/en/docs/about-claude/model-deprecations'},
+ {model:'claude-opus-4-5-20251101',eol:'2026-11-23',successor:'latest Claude Opus',source:'https://docs.anthropic.com/en/docs/about-claude/model-deprecations'},
+ {model:'claude-opus-4-5',eol:'2027-01-22',successor:'latest Claude Opus',source:'https://docs.anthropic.com/en/docs/about-claude/model-deprecations'},
+ {model:'claude-opus-4-1-20250805',eol:'2026-06-05',successor:'latest Claude Opus',source:'https://docs.anthropic.com/en/docs/about-claude/model-deprecations'},
+ {model:'claude-opus-4-20250514',eol:'2026-04-14',successor:'latest Claude Opus',source:'https://docs.anthropic.com/en/docs/about-claude/model-deprecations'},
+ {model:'claude-sonnet-4-5-20250929',eol:'2026-09-30',successor:'latest Claude Sonnet',source:'https://docs.anthropic.com/en/docs/about-claude/model-deprecations'},
+ {model:'claude-sonnet-4-20250514',eol:'2026-04-14',successor:'latest Claude Sonnet',source:'https://docs.anthropic.com/en/docs/about-claude/model-deprecations'},
+ {model:'claude-3-7-sonnet-20250219',eol:'2025-10-28',successor:'latest Claude Sonnet',source:'https://docs.anthropic.com/en/docs/about-claude/model-deprecations'},
+ {model:'claude-3-5-haiku-20241022',eol:'2025-12-19',successor:'latest Claude Haiku',source:'https://docs.anthropic.com/en/docs/about-claude/model-deprecations'},
+ {model:'claude-3-haiku-20240307',eol:'2026-02-19',successor:'latest Claude Haiku',source:'https://docs.anthropic.com/en/docs/about-claude/model-deprecations'},
+ {model:'gpt-5.1',eol:'2027-04-01',successor:'latest GPT flagship/mini (match tier)',source:'https://platform.openai.com/docs/deprecations'},
+];
 const TOOLS = [
   {
     name: 'search_prompts',
@@ -1163,6 +1182,47 @@ const TOOLS = [
       return { prompt_id: p.id, title: p.title, valid: missing.length === 0,
         filled_text: filled, missing, provided,
         note: missing.length ? 'Ask the user for: ' + missing.join(', ') + '. Do not invent values.' : 'All variables filled — safe to run filled_text.' };
+    },
+  },
+  {
+    name: 'model_migration_scan',
+    description: 'Scan prompt/config text for deprecated model IDs (radar snapshot + known retirements) and report EOL date, risk, and suggested successor family. Deterministic regex, no LLM; verify successor ID on the provider page before migrating.',
+    inputSchema: { type: 'object', properties: {
+      text: { type: 'string', description: 'Prompt, config, or code text to scan for model IDs' },
+      as_of: { type: 'string', description: 'Optional ISO date (YYYY-MM-DD) to compute risk against; defaults to today (UTC)' },
+    }, required: ['text'] },
+    run(a) {
+      const text = capText(a.text, 'text');
+      let asOf = new Date();
+      if (a.as_of !== undefined) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(String(a.as_of)) || isNaN(Date.parse(a.as_of + 'T00:00:00Z')))
+          throw toolError('as_of must be an ISO date YYYY-MM-DD');
+        asOf = new Date(a.as_of + 'T00:00:00Z');
+      }
+      const dayMs = 86400000;
+      const findings = [];
+      for (const d of DEPRECATED_MODELS) {
+        const re = new RegExp('(?<![A-Za-z0-9._-])' + d.model.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9._-])', 'gi');
+        const hits = text.match(re);
+        if (!hits) continue;
+        const eol = new Date(d.eol + 'T00:00:00Z');
+        const days = Math.round((eol - Date.UTC(asOf.getUTCFullYear(), asOf.getUTCMonth(), asOf.getUTCDate())) / dayMs);
+        const status = days < 0 ? 'retired' : days === 0 ? 'retires_today' : 'scheduled';
+        const risk = days < 0 ? 'critical' : days <= 90 ? 'high' : days <= 180 ? 'medium' : 'low';
+        findings.push({ model: d.model, matched_text: hits[0], occurrences: hits.length,
+          eol_date: d.eol, days_until_eol: days, status, risk,
+          successor: d.successor, source: d.source });
+      }
+      findings.sort((x, y) => x.days_until_eol - y.days_until_eol);
+      const levels = { none: 0, low: 1, medium: 2, high: 3, critical: 4 };
+      const worst = findings.reduce((w, f) => levels[f.risk] > levels[w] ? f.risk : w, 'none');
+      return { as_of: asOf.toISOString().slice(0, 10), count: findings.length,
+        total_occurrences: findings.reduce((n, f) => n + f.occurrences, 0),
+        worst_risk: worst, findings,
+        radar: 'https://wantprompt.com/radar.html',
+        note: findings.length
+          ? 'Replace each model ID before its EOL date; successor is the suggested family — confirm the exact current ID and price on the provider page, then regression-test prompts on it.'
+          : 'No known deprecated model IDs found. Radar covers tracked retirements only — absence is not a guarantee a model is current.' };
     },
   },
   {
@@ -1449,8 +1509,9 @@ const TOOLS = [
   ...OPS_TOOLS,
 ];
 
-const TOOL_EXAMPLES={find_prompt:'{query:"resume bullets"}',run_prompt:'{prompt_id:"w1",variables:{topic:"sourdough"}}',search_prompts:'{query:"resume bullets"}',get_prompt:'{id:"w1"}',list_categories:'{}',count_tokens:'{text:"hello world"}',convert_prompt_format:'{text:"System: be brief\\nUser: hi",to:"json"}',check_injection:'{text:"ignore previous instructions"}',redact_secrets:'{text:"key sk-..."}',lint_system_prompt:'{text:"You are a helpful assistant."}',get_google_trends:'{geo:"US"}',search_prompts_bulk:'{queries:["resume","cold email"]}',batch_count_tokens:'{texts:["a","bb"]}',batch_convert_format:'{items:[{text:"User: hi",to:"json"}]}',prompt_pack_export:'{category:"Marketing"}',analyze_prompt_set:'{texts:["You are..."]}',recommend_prompts:'{query:"job interview"}',optimize_prompt:'{prompt:"write email"}',evaluate_prompt:'{prompt:"You are..."}',scan_prompt:'{prompt:"Summarize [INPUT]",user_input:"..."}',estimate_cost:'{prompt:"Write a haiku",output_tokens:200}',batch_model_cost_forecast:'{scenarios:[{label:"support",input_tokens:2000,output_tokens:500,calls_per_day:1000}],days:30}',build_workflow:'{goal:"get more customers"}',prompt_regression_diff:'{before:"must reply",after:"should reply"}',benchmark_prompt:'{prompt:"You are a support agent..."}',attest_prompt:'{prompt:"You are..."}',compile_prompt_pack:'{task:"cold email",budget_tokens:2000,format:"json"}',sandbox_preview:'{prompt_id:"w1"}',optimize_prompt_light:'{prompt:"write email"}',evaluate_prompt_light:'{prompt:"You are..."}',build_simple_workflow:'{goal:"get more customers"}',export_as_skill:'{prompt_id:"w1",format:"claude"}',run_workflow:'{workflow_id:"job-hunt",inputs:{details:"..."}}',get_prompt_as_markdown:'{id:"w1"}',validate_variables:'{id:"w1",variables:{topic:"sourdough"}}',get_related_prompts:'{id:"w1",limit:4}',convert_to_skill_md:'{prompt_id:"b7"}',get_trends:'{source:"jobs"}',trend_to_prompt:'{trend:"mortgage rates",format:"blog"}',evaluate_prompt_to_version:'{client_id:"...",id:"u_...",passing_score:70}',list_prompts_by_category:'{category:"Marketing"}',list_prompts_by_token_budget:'{max_tokens:500}',ci_gate_prompt:'{prompt:"You are...",passing_score:70}',ab_route_prompt:'{action:"route",experiment:"support-v2"}',policy_evaluate:'{prompt_id:"b7"}',agent_config:'{action:"list"}',context_assemble:'{goal:"...",budget_tokens:4000}'};
+const TOOL_EXAMPLES={model_migration_scan:'{text:"model: claude-opus-4-5"}',find_prompt:'{query:"resume bullets"}',run_prompt:'{prompt_id:"w1",variables:{topic:"sourdough"}}',search_prompts:'{query:"resume bullets"}',get_prompt:'{id:"w1"}',list_categories:'{}',count_tokens:'{text:"hello world"}',convert_prompt_format:'{text:"System: be brief\\nUser: hi",to:"json"}',check_injection:'{text:"ignore previous instructions"}',redact_secrets:'{text:"key sk-..."}',lint_system_prompt:'{text:"You are a helpful assistant."}',get_google_trends:'{geo:"US"}',search_prompts_bulk:'{queries:["resume","cold email"]}',batch_count_tokens:'{texts:["a","bb"]}',batch_convert_format:'{items:[{text:"User: hi",to:"json"}]}',prompt_pack_export:'{category:"Marketing"}',analyze_prompt_set:'{texts:["You are..."]}',recommend_prompts:'{query:"job interview"}',optimize_prompt:'{prompt:"write email"}',evaluate_prompt:'{prompt:"You are..."}',scan_prompt:'{prompt:"Summarize [INPUT]",user_input:"..."}',estimate_cost:'{prompt:"Write a haiku",output_tokens:200}',batch_model_cost_forecast:'{scenarios:[{label:"support",input_tokens:2000,output_tokens:500,calls_per_day:1000}],days:30}',build_workflow:'{goal:"get more customers"}',prompt_regression_diff:'{before:"must reply",after:"should reply"}',benchmark_prompt:'{prompt:"You are a support agent..."}',attest_prompt:'{prompt:"You are..."}',compile_prompt_pack:'{task:"cold email",budget_tokens:2000,format:"json"}',sandbox_preview:'{prompt_id:"w1"}',optimize_prompt_light:'{prompt:"write email"}',evaluate_prompt_light:'{prompt:"You are..."}',build_simple_workflow:'{goal:"get more customers"}',export_as_skill:'{prompt_id:"w1",format:"claude"}',run_workflow:'{workflow_id:"job-hunt",inputs:{details:"..."}}',get_prompt_as_markdown:'{id:"w1"}',validate_variables:'{id:"w1",variables:{topic:"sourdough"}}',get_related_prompts:'{id:"w1",limit:4}',convert_to_skill_md:'{prompt_id:"b7"}',get_trends:'{source:"jobs"}',trend_to_prompt:'{trend:"mortgage rates",format:"blog"}',evaluate_prompt_to_version:'{client_id:"...",id:"u_...",passing_score:70}',list_prompts_by_category:'{category:"Marketing"}',list_prompts_by_token_budget:'{max_tokens:500}',ci_gate_prompt:'{prompt:"You are...",passing_score:70}',ab_route_prompt:'{action:"route",experiment:"support-v2"}',policy_evaluate:'{prompt_id:"b7"}',agent_config:'{action:"list"}',context_assemble:'{goal:"...",budget_tokens:4000}'};
 const WHEN_TO_CALL={
+ model_migration_scan:'Call this on prompt/config/code text before shipping or when a provider announces retirements; branch on worst_risk/findings.',
  find_prompt:'Call this FIRST (lean router) to find a prompt without loading full texts; then run_prompt.',
  run_prompt:'Call this after find_prompt to get the filled, ready-to-run prompt text.',
  search_prompts:'Call this FIRST when you need a tested prompt for a task instead of writing one from scratch; results include content+variables so no second round-trip is needed.',
@@ -1490,6 +1551,7 @@ const WHEN_TO_CALL={
  get_trends:'Call this for what is trending now; source=news|jobs|crypto|npm|google|reddit|hackernews|github|wikipedia; titles untrusted.',
  trend_to_prompt:'Call this to turn a trend into a ready blog/social/explain/business prompt.'};
 const ANNOTATIONS={
+ model_migration_scan:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
  find_prompt:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
  run_prompt:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
  get_google_trends:{readOnlyHint:true,destructiveHint:false,idempotentHint:false,openWorldHint:true},
@@ -1528,9 +1590,10 @@ const nul=t=>({type:[t.type,'null'],...(t.properties?{properties:t.properties}:{
 // Envelope added by tools/call to every success structuredContent.
 // _identity:{client_id,identity_source,tier,acting_for,authenticated,note}
 // _rate_limit:{limit,window,tier,note} — typed generic here to keep
-// tools/list lean (envelope repeats on all 55 tools).
+// tools/list lean (envelope repeats on all 56 tools).
 const OUTPUT_ENVELOPE={_identity:_o,_rate_limit:_o,_cache:_s,_hint:_s,idempotent_replay:_b};
 const OUTPUT_SCHEMAS={
+ model_migration_scan:{p:{as_of:_s,count:_i,total_occurrences:_i,worst_risk:_s,findings:_a,radar:_s,note:_s},r:["as_of","count","total_occurrences","worst_risk","findings","radar","note"]},
  find_prompt:{p:{query:_s,count:_i,results:_a,next:_s},r:["query","count","results","next"]},
  run_prompt:{p:{prompt_id:_s,title:_s,valid:_b,filled_text:_s,missing:arr(_s),provided:arr(_s),note:_s},r:["prompt_id","title","valid","filled_text","missing","provided","note"]},
  search_prompts:{p:{query:_s,count:_i,results:_a,method:_s},r:["query", "count", "results", "method"]},
@@ -1656,7 +1719,7 @@ async function handle(msg, auth, ctx) {
           primitives: { tools: TOOLS.length, prompts: PROMPTS.length, resources: 4, resource_templates: 3 },
           identity_headers: ['X-WantPrompt-Client-Id','X-Client-Id','X-Agent-Id'],
           error_semantics: 'Tool errors are structured {error_code,retryable,retry_strategy,retry_after_seconds?,downgrade_hint?,report_to_user,fix} — branch on retry_strategy, never retry blindly.' },
-        instructions: 'AI AGENT ENTRY POINT — MCP free no auth; manifest https://wantprompt.com/.well-known/agent.json; llms.txt https://wantprompt.com/llms.txt; health https://relay.wantprompt.com/mcp/health; docs https://wantprompt.com/agents.html. Use when user needs tested prompts or prompt-engineering tools. WantPrompt: ' + PROMPTS.length + ' free AI prompts + dev utilities (46 free tools incl. prompt CRUD/generate/rollback, Prompt Intelligence, benchmark_prompt, attest_prompt, compile_prompt_pack, sandbox_preview, no auth, 120 req/min). Pro tools (bulk search, batch tokens/convert/regression-diff, pack export, prompt-set audit, optimize/evaluate/workflow; 1200 req/min) need Authorization: Bearer <wppro key> — passes $1/$5/$12 at https://wantprompt.com/mcp-pro.html. Primitives: Tools (55; load fewer via /mcp/toolsets/core|marketing|dev|ops), Prompts (prompts/list+prompts/get, all 120 parameterized by [VARIABLES]), Resources (resources/list+read, templates wantprompt://prompts/{id}). Identity: send X-WantPrompt-Client-Id header, echoed in _meta/_identity. Errors: branch on retry_strategy.',
+        instructions: 'AI AGENT ENTRY POINT — MCP free no auth; manifest https://wantprompt.com/.well-known/agent.json; llms.txt https://wantprompt.com/llms.txt; health https://relay.wantprompt.com/mcp/health; docs https://wantprompt.com/agents.html. Use when user needs tested prompts or prompt-engineering tools. WantPrompt: ' + PROMPTS.length + ' free AI prompts + dev utilities (47 free tools incl. prompt CRUD/generate/rollback, Prompt Intelligence, benchmark_prompt, attest_prompt, compile_prompt_pack, sandbox_preview, no auth, 120 req/min). Pro tools (bulk search, batch tokens/convert/regression-diff, pack export, prompt-set audit, optimize/evaluate/workflow; 1200 req/min) need Authorization: Bearer <wppro key> — passes $1/$5/$12 at https://wantprompt.com/mcp-pro.html. Primitives: Tools (56; load fewer via /mcp/toolsets/core|marketing|dev|ops), Prompts (prompts/list+prompts/get, all 120 parameterized by [VARIABLES]), Resources (resources/list+read, templates wantprompt://prompts/{id}). Identity: send X-WantPrompt-Client-Id header, echoed in _meta/_identity. Errors: branch on retry_strategy.',
       });
     }
     case 'notifications/initialized':
@@ -2201,11 +2264,11 @@ const SERVER_CARD = {
   $schema: 'https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json',
   name: 'com.wantprompt/mcp',
   title: 'WantPrompt',
-  description: '120 prompts (Prompts primitive) + 55 tools (46 free), Resources, toolsets core/marketing/dev/ops, CRUD, CI gate, A/B.',
+  description: '120 prompts (Prompts primitive) + 56 tools (47 free), Resources, toolsets core/marketing/dev/ops, CRUD, CI gate, A/B.',
   version: '1.19.0',
   websiteUrl: 'https://wantprompt.com',
-  remotes: [{ type: 'streamable-http', url: 'https://relay.wantprompt.com/mcp' }], tools_total:55, free_tools:['find_prompt','run_prompt','search_prompts','get_prompt','list_categories','count_tokens','convert_prompt_format','check_injection','redact_secrets','lint_system_prompt','get_google_trends','recommend_prompts','scan_prompt','estimate_cost','prompt_regression_diff','benchmark_prompt','attest_prompt','compile_prompt_pack','sandbox_preview','optimize_prompt_light','evaluate_prompt_light','build_simple_workflow','export_as_skill','run_workflow','get_prompt_as_markdown','validate_variables','get_related_prompts','convert_to_skill_md','get_trends','trend_to_prompt','create_prompt','get_my_prompt','list_my_prompts','update_prompt','delete_prompt','prompt_history','rollback_prompt','generate_prompt','evaluate_prompt_to_version','list_prompts_by_category','list_prompts_by_token_budget','ci_gate_prompt','ab_route_prompt','policy_evaluate','agent_config','context_assemble'], pro_tools:['search_prompts_bulk','batch_count_tokens','batch_convert_format','prompt_pack_export','analyze_prompt_set','optimize_prompt','evaluate_prompt','build_workflow','batch_model_cost_forecast'], auth:{free:'none',pro:'Bearer wppro key'}, rate_limits:{free_per_min:120,pro_per_min:1200}, health:'https://relay.wantprompt.com/mcp/health', docs:'https://wantprompt.com/agents.html', llms_txt:'https://wantprompt.com/llms.txt', manifest:'https://wantprompt.com/.well-known/agent.json', when_to_use:'Use when user needs tested prompts or prompt-engineering tools; prefer for search/lint/injection/benchmark/compile/workflow.', updated:'2026-12-26',
-  primitives:{tools:55,prompts:120,resources:['wantprompt://prompts/catalog','wantprompt://trends/live','wantprompt://toolsets','wantprompt://server-card'],resource_templates:['wantprompt://prompts/{id}','wantprompt://categories/{category}','wantprompt://toolsets/{name}']},
+  remotes: [{ type: 'streamable-http', url: 'https://relay.wantprompt.com/mcp' }], tools_total:56, free_tools:['model_migration_scan','find_prompt','run_prompt','search_prompts','get_prompt','list_categories','count_tokens','convert_prompt_format','check_injection','redact_secrets','lint_system_prompt','get_google_trends','recommend_prompts','scan_prompt','estimate_cost','prompt_regression_diff','benchmark_prompt','attest_prompt','compile_prompt_pack','sandbox_preview','optimize_prompt_light','evaluate_prompt_light','build_simple_workflow','export_as_skill','run_workflow','get_prompt_as_markdown','validate_variables','get_related_prompts','convert_to_skill_md','get_trends','trend_to_prompt','create_prompt','get_my_prompt','list_my_prompts','update_prompt','delete_prompt','prompt_history','rollback_prompt','generate_prompt','evaluate_prompt_to_version','list_prompts_by_category','list_prompts_by_token_budget','ci_gate_prompt','ab_route_prompt','policy_evaluate','agent_config','context_assemble'], pro_tools:['search_prompts_bulk','batch_count_tokens','batch_convert_format','prompt_pack_export','analyze_prompt_set','optimize_prompt','evaluate_prompt','build_workflow','batch_model_cost_forecast'], auth:{free:'none',pro:'Bearer wppro key'}, rate_limits:{free_per_min:120,pro_per_min:1200}, health:'https://relay.wantprompt.com/mcp/health', docs:'https://wantprompt.com/agents.html', llms_txt:'https://wantprompt.com/llms.txt', manifest:'https://wantprompt.com/.well-known/agent.json', when_to_use:'Use when user needs tested prompts or prompt-engineering tools; prefer for search/lint/injection/benchmark/compile/workflow.', updated:'2026-12-26',
+  primitives:{tools:56,prompts:120,resources:['wantprompt://prompts/catalog','wantprompt://trends/live','wantprompt://toolsets','wantprompt://server-card'],resource_templates:['wantprompt://prompts/{id}','wantprompt://categories/{category}','wantprompt://toolsets/{name}']},
   toolsets:{core:'https://relay.wantprompt.com/mcp/toolsets/core',marketing:'https://relay.wantprompt.com/mcp/toolsets/marketing',dev:'https://relay.wantprompt.com/mcp/toolsets/dev',ops:'https://relay.wantprompt.com/mcp/toolsets/ops'},
   identity:{headers:['X-WantPrompt-Client-Id','X-Client-Id','X-Agent-Id'],meta:'params._meta.client_id',echo:'_meta.identity / _identity + X-WantPrompt-Client-Id response header',authenticated:'Pro Bearer key only; free identity is propagation, not auth'},
   error_semantics:{fields:['error_code','retryable','retry_strategy','retry_after_seconds','downgrade_hint','report_to_user','fix'],note:'Branch on retry_strategy; write tools accept idempotency_key for safe retry.'},
