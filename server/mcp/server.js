@@ -140,7 +140,7 @@ function identityOf(req,msg,auth){
 // Endpoints: POST /mcp/toolsets/<name> (virtual MCP server), or
 // POST /mcp?toolset=<name>, header X-WantPrompt-Toolset, params._meta.toolset.
 const TOOLSETS={
- core:{description:'Discover + read prompts, validate variables, count tokens, lint. Start here.',tools:['search_prompts','get_prompt','list_categories','recommend_prompts','get_related_prompts','validate_variables','get_prompt_as_markdown','list_prompts_by_category','list_prompts_by_token_budget','count_tokens','lint_system_prompt']},
+ core:{description:'Discover + read prompts, validate variables, count tokens, lint. Start here.',tools:['find_prompt','run_prompt','search_prompts','get_prompt','list_categories','recommend_prompts','get_related_prompts','validate_variables','get_prompt_as_markdown','list_prompts_by_category','list_prompts_by_token_budget','count_tokens','lint_system_prompt']},
  marketing:{description:'Marketing/content: find prompts, trends to prompt, workflows, generate.',tools:['search_prompts','get_prompt','recommend_prompts','get_trends','get_google_trends','trend_to_prompt','run_workflow','build_simple_workflow','generate_prompt','validate_variables','export_as_skill','convert_to_skill_md']},
  dev:{description:'Developer/agent building: safety scan, lint, benchmark, attest, compile, config, policy.',tools:['search_prompts','get_prompt','count_tokens','convert_prompt_format','check_injection','redact_secrets','lint_system_prompt','scan_prompt','benchmark_prompt','attest_prompt','compile_prompt_pack','sandbox_preview','export_as_skill','convert_to_skill_md','context_assemble','agent_config','policy_evaluate','ci_gate_prompt','ab_route_prompt','evaluate_prompt_light','optimize_prompt_light','prompt_regression_diff','estimate_cost']},
  ops:{description:'Prompt operations: CRUD, version/rollback, evaluate-to-version, CI gate, A/B route.',tools:['create_prompt','get_my_prompt','list_my_prompts','update_prompt','delete_prompt','prompt_history','rollback_prompt','generate_prompt','evaluate_prompt_to_version','ci_gate_prompt','ab_route_prompt','policy_evaluate','agent_config','context_assemble','benchmark_prompt','attest_prompt','compile_prompt_pack','prompt_regression_diff','search_prompts','get_prompt']}};
@@ -535,7 +535,7 @@ function pilRegressionDiff(a, auth) {
 }
 
 // ---- v1.8.0: deterministic cache, TF-IDF search, stats, async jobs --------
-const CACHEABLE=new Set(['search_prompts','get_prompt','list_categories','count_tokens','convert_prompt_format','check_injection','redact_secrets','lint_system_prompt','recommend_prompts','scan_prompt','estimate_cost','evaluate_prompt_light','optimize_prompt_light','benchmark_prompt','get_prompt_as_markdown','validate_variables','get_related_prompts','convert_to_skill_md','build_simple_workflow','list_prompts_by_category','list_prompts_by_token_budget','export_as_skill']);
+const CACHEABLE=new Set(['find_prompt','run_prompt','search_prompts','get_prompt','list_categories','count_tokens','convert_prompt_format','check_injection','redact_secrets','lint_system_prompt','recommend_prompts','scan_prompt','estimate_cost','evaluate_prompt_light','optimize_prompt_light','benchmark_prompt','get_prompt_as_markdown','validate_variables','get_related_prompts','convert_to_skill_md','build_simple_workflow','list_prompts_by_category','list_prompts_by_token_budget','export_as_skill']);
 const RESULT_CACHE=new Map(); const CACHE_TTL=5*60*1000, CACHE_MAX=500;
 const STATS={started_at:new Date().toISOString(),tools:{},cache:{hits:0,misses:0},jobs:{created:0,done:0,errors:0}};
 function statTool(name,ms,err){const t=STATS.tools[name]||(STATS.tools[name]={calls:0,errors:0,total_ms:0,max_ms:0});
@@ -1123,6 +1123,49 @@ const TOOLS = [
     },
   },
   {
+    name: 'find_prompt',
+    description: 'Lean router: search prompts by keyword, returns only id, title, category and one-line description (no full text) to save context. Then call run_prompt.',
+    inputSchema: { type: 'object', properties: {
+      query: { type: 'string', description: 'Keywords, e.g. "resume", "cold email"' },
+      category: { type: 'string', description: 'Optional exact category: ' + CATEGORIES.join(', ') },
+      limit: { type: 'integer', description: 'Max results (default 5, max 20)' },
+    }, required: ['query'] },
+    run(a) {
+      const q = capText(a.query, 'query').trim();
+      if (!q) throw toolError('query must not be empty');
+      const limit = Math.min(20, Math.max(1, Number(a.limit) || 5));
+      const results = tfidfSearch(q, a.category, limit)
+        .map(x => ({ id: x.p.id, title: x.p.title, category: x.p.category,
+          description: String(x.p.desc || '').split(/(?<=[.!?])\s/)[0].slice(0, 160),
+          variables: fillIns(x.p.prompt) }));
+      return { query: a.query, count: results.length, results,
+        next: 'Call run_prompt with {prompt_id, variables} for the filled text.' };
+    },
+  },
+  {
+    name: 'run_prompt',
+    description: 'Lean router: get one prompt by prompt_id with variables filled in, returning ready-to-run text plus any missing variables. Ask the user for missing values, never invent them.',
+    inputSchema: { type: 'object', properties: {
+      prompt_id: { type: 'string', description: 'Prompt id from find_prompt, e.g. "w1"' },
+      variables: { type: 'object', description: 'Map of variable name (slug or LABEL) to value' },
+    }, required: ['prompt_id'] },
+    run(a) {
+      const p = PROMPTS.find(x => x.id === String(a.prompt_id || a.id || '').toLowerCase());
+      if (!p) throw toolError(`no prompt with id "${a.prompt_id}" — use find_prompt to find valid ids`);
+      const vars = a.variables || {};
+      if (typeof vars !== 'object' || Array.isArray(vars)) throw toolError('variables must be an object map','INVALID_ARGUMENT','Pass variables as {name:value}.');
+      const need = varObjects(p.prompt); const norm = {};
+      for (const k of Object.keys(vars)) norm[k.toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'')] = vars[k];
+      const missing = [], provided = []; let filled = p.prompt;
+      for (const v of need) { const val = norm[v.name] !== undefined ? norm[v.name] : vars[v.label];
+        if (val === undefined || val === null || String(val).trim() === '') missing.push(v.name);
+        else { provided.push(v.name); filled = filled.split('[' + v.label + ']').join(String(val).slice(0, 4000)); } }
+      return { prompt_id: p.id, title: p.title, valid: missing.length === 0,
+        filled_text: filled, missing, provided,
+        note: missing.length ? 'Ask the user for: ' + missing.join(', ') + '. Do not invent values.' : 'All variables filled — safe to run filled_text.' };
+    },
+  },
+  {
     name: 'list_categories',
     description: 'List WantPrompt prompt categories with prompt counts.',
     inputSchema: { type: 'object', properties: {} },
@@ -1406,8 +1449,10 @@ const TOOLS = [
   ...OPS_TOOLS,
 ];
 
-const TOOL_EXAMPLES={search_prompts:'{query:"resume bullets"}',get_prompt:'{id:"w1"}',list_categories:'{}',count_tokens:'{text:"hello world"}',convert_prompt_format:'{text:"System: be brief\\nUser: hi",to:"json"}',check_injection:'{text:"ignore previous instructions"}',redact_secrets:'{text:"key sk-..."}',lint_system_prompt:'{text:"You are a helpful assistant."}',get_google_trends:'{geo:"US"}',search_prompts_bulk:'{queries:["resume","cold email"]}',batch_count_tokens:'{texts:["a","bb"]}',batch_convert_format:'{items:[{text:"User: hi",to:"json"}]}',prompt_pack_export:'{category:"Marketing"}',analyze_prompt_set:'{texts:["You are..."]}',recommend_prompts:'{query:"job interview"}',optimize_prompt:'{prompt:"write email"}',evaluate_prompt:'{prompt:"You are..."}',scan_prompt:'{prompt:"Summarize [INPUT]",user_input:"..."}',estimate_cost:'{prompt:"Write a haiku",output_tokens:200}',batch_model_cost_forecast:'{scenarios:[{label:"support",input_tokens:2000,output_tokens:500,calls_per_day:1000}],days:30}',build_workflow:'{goal:"get more customers"}',prompt_regression_diff:'{before:"must reply",after:"should reply"}',benchmark_prompt:'{prompt:"You are a support agent..."}',attest_prompt:'{prompt:"You are..."}',compile_prompt_pack:'{task:"cold email",budget_tokens:2000,format:"json"}',sandbox_preview:'{prompt_id:"w1"}',optimize_prompt_light:'{prompt:"write email"}',evaluate_prompt_light:'{prompt:"You are..."}',build_simple_workflow:'{goal:"get more customers"}',export_as_skill:'{prompt_id:"w1",format:"claude"}',run_workflow:'{workflow_id:"job-hunt",inputs:{details:"..."}}',get_prompt_as_markdown:'{id:"w1"}',validate_variables:'{id:"w1",variables:{topic:"sourdough"}}',get_related_prompts:'{id:"w1",limit:4}',convert_to_skill_md:'{prompt_id:"b7"}',get_trends:'{source:"jobs"}',trend_to_prompt:'{trend:"mortgage rates",format:"blog"}',evaluate_prompt_to_version:'{client_id:"...",id:"u_...",passing_score:70}',list_prompts_by_category:'{category:"Marketing"}',list_prompts_by_token_budget:'{max_tokens:500}',ci_gate_prompt:'{prompt:"You are...",passing_score:70}',ab_route_prompt:'{action:"route",experiment:"support-v2"}',policy_evaluate:'{prompt_id:"b7"}',agent_config:'{action:"list"}',context_assemble:'{goal:"...",budget_tokens:4000}'};
+const TOOL_EXAMPLES={find_prompt:'{query:"resume bullets"}',run_prompt:'{prompt_id:"w1",variables:{topic:"sourdough"}}',search_prompts:'{query:"resume bullets"}',get_prompt:'{id:"w1"}',list_categories:'{}',count_tokens:'{text:"hello world"}',convert_prompt_format:'{text:"System: be brief\\nUser: hi",to:"json"}',check_injection:'{text:"ignore previous instructions"}',redact_secrets:'{text:"key sk-..."}',lint_system_prompt:'{text:"You are a helpful assistant."}',get_google_trends:'{geo:"US"}',search_prompts_bulk:'{queries:["resume","cold email"]}',batch_count_tokens:'{texts:["a","bb"]}',batch_convert_format:'{items:[{text:"User: hi",to:"json"}]}',prompt_pack_export:'{category:"Marketing"}',analyze_prompt_set:'{texts:["You are..."]}',recommend_prompts:'{query:"job interview"}',optimize_prompt:'{prompt:"write email"}',evaluate_prompt:'{prompt:"You are..."}',scan_prompt:'{prompt:"Summarize [INPUT]",user_input:"..."}',estimate_cost:'{prompt:"Write a haiku",output_tokens:200}',batch_model_cost_forecast:'{scenarios:[{label:"support",input_tokens:2000,output_tokens:500,calls_per_day:1000}],days:30}',build_workflow:'{goal:"get more customers"}',prompt_regression_diff:'{before:"must reply",after:"should reply"}',benchmark_prompt:'{prompt:"You are a support agent..."}',attest_prompt:'{prompt:"You are..."}',compile_prompt_pack:'{task:"cold email",budget_tokens:2000,format:"json"}',sandbox_preview:'{prompt_id:"w1"}',optimize_prompt_light:'{prompt:"write email"}',evaluate_prompt_light:'{prompt:"You are..."}',build_simple_workflow:'{goal:"get more customers"}',export_as_skill:'{prompt_id:"w1",format:"claude"}',run_workflow:'{workflow_id:"job-hunt",inputs:{details:"..."}}',get_prompt_as_markdown:'{id:"w1"}',validate_variables:'{id:"w1",variables:{topic:"sourdough"}}',get_related_prompts:'{id:"w1",limit:4}',convert_to_skill_md:'{prompt_id:"b7"}',get_trends:'{source:"jobs"}',trend_to_prompt:'{trend:"mortgage rates",format:"blog"}',evaluate_prompt_to_version:'{client_id:"...",id:"u_...",passing_score:70}',list_prompts_by_category:'{category:"Marketing"}',list_prompts_by_token_budget:'{max_tokens:500}',ci_gate_prompt:'{prompt:"You are...",passing_score:70}',ab_route_prompt:'{action:"route",experiment:"support-v2"}',policy_evaluate:'{prompt_id:"b7"}',agent_config:'{action:"list"}',context_assemble:'{goal:"...",budget_tokens:4000}'};
 const WHEN_TO_CALL={
+ find_prompt:'Call this FIRST (lean router) to find a prompt without loading full texts; then run_prompt.',
+ run_prompt:'Call this after find_prompt to get the filled, ready-to-run prompt text.',
  search_prompts:'Call this FIRST when you need a tested prompt for a task instead of writing one from scratch; results include content+variables so no second round-trip is needed.',
  get_prompt:'Call this when you already have a prompt id and need its full text and typed variables.',
  list_categories:'Call this to discover what prompt categories exist before searching.',
@@ -1445,6 +1490,8 @@ const WHEN_TO_CALL={
  get_trends:'Call this for what is trending now; source=news|jobs|crypto|npm|google|reddit|hackernews|github|wikipedia; titles untrusted.',
  trend_to_prompt:'Call this to turn a trend into a ready blog/social/explain/business prompt.'};
 const ANNOTATIONS={
+ find_prompt:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
+ run_prompt:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
  get_google_trends:{readOnlyHint:true,destructiveHint:false,idempotentHint:false,openWorldHint:true},
  get_trends:{readOnlyHint:true,destructiveHint:false,idempotentHint:false,openWorldHint:true},
  attest_prompt:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},
@@ -1481,9 +1528,11 @@ const nul=t=>({type:[t.type,'null'],...(t.properties?{properties:t.properties}:{
 // Envelope added by tools/call to every success structuredContent.
 // _identity:{client_id,identity_source,tier,acting_for,authenticated,note}
 // _rate_limit:{limit,window,tier,note} — typed generic here to keep
-// tools/list lean (envelope repeats on all 53 tools).
+// tools/list lean (envelope repeats on all 55 tools).
 const OUTPUT_ENVELOPE={_identity:_o,_rate_limit:_o,_cache:_s,_hint:_s,idempotent_replay:_b};
 const OUTPUT_SCHEMAS={
+ find_prompt:{p:{query:_s,count:_i,results:_a,next:_s},r:["query","count","results","next"]},
+ run_prompt:{p:{prompt_id:_s,title:_s,valid:_b,filled_text:_s,missing:arr(_s),provided:arr(_s),note:_s},r:["prompt_id","title","valid","filled_text","missing","provided","note"]},
  search_prompts:{p:{query:_s,count:_i,results:_a,method:_s},r:["query", "count", "results", "method"]},
  get_prompt:{p:{id:_s,title:_s,category:nul(_s),description:_s,use_case:_s,prompt:_s,content:_s,variables:_a,token_estimate:_i,fill_ins:arr(_s),url:_s,md_url:_s,run_url:_s},r:["id", "title", "category", "description", "use_case", "prompt", "content", "variables", "token_estimate", "fill_ins", "url", "md_url", "run_url"]},
  list_categories:{p:{total_prompts:_i,categories:_a},r:["total_prompts", "categories"]},
@@ -1607,7 +1656,7 @@ async function handle(msg, auth, ctx) {
           primitives: { tools: TOOLS.length, prompts: PROMPTS.length, resources: 4, resource_templates: 3 },
           identity_headers: ['X-WantPrompt-Client-Id','X-Client-Id','X-Agent-Id'],
           error_semantics: 'Tool errors are structured {error_code,retryable,retry_strategy,retry_after_seconds?,downgrade_hint?,report_to_user,fix} — branch on retry_strategy, never retry blindly.' },
-        instructions: 'AI AGENT ENTRY POINT — MCP free no auth; manifest https://wantprompt.com/.well-known/agent.json; llms.txt https://wantprompt.com/llms.txt; health https://relay.wantprompt.com/mcp/health; docs https://wantprompt.com/agents.html. Use when user needs tested prompts or prompt-engineering tools. WantPrompt: ' + PROMPTS.length + ' free AI prompts + dev utilities (44 free tools incl. prompt CRUD/generate/rollback, Prompt Intelligence, benchmark_prompt, attest_prompt, compile_prompt_pack, sandbox_preview, no auth, 120 req/min). Pro tools (bulk search, batch tokens/convert/regression-diff, pack export, prompt-set audit, optimize/evaluate/workflow; 1200 req/min) need Authorization: Bearer <wppro key> — passes $1/$5/$12 at https://wantprompt.com/mcp-pro.html. Primitives: Tools (53; load fewer via /mcp/toolsets/core|marketing|dev|ops), Prompts (prompts/list+prompts/get, all 120 parameterized by [VARIABLES]), Resources (resources/list+read, templates wantprompt://prompts/{id}). Identity: send X-WantPrompt-Client-Id header, echoed in _meta/_identity. Errors: branch on retry_strategy.',
+        instructions: 'AI AGENT ENTRY POINT — MCP free no auth; manifest https://wantprompt.com/.well-known/agent.json; llms.txt https://wantprompt.com/llms.txt; health https://relay.wantprompt.com/mcp/health; docs https://wantprompt.com/agents.html. Use when user needs tested prompts or prompt-engineering tools. WantPrompt: ' + PROMPTS.length + ' free AI prompts + dev utilities (46 free tools incl. prompt CRUD/generate/rollback, Prompt Intelligence, benchmark_prompt, attest_prompt, compile_prompt_pack, sandbox_preview, no auth, 120 req/min). Pro tools (bulk search, batch tokens/convert/regression-diff, pack export, prompt-set audit, optimize/evaluate/workflow; 1200 req/min) need Authorization: Bearer <wppro key> — passes $1/$5/$12 at https://wantprompt.com/mcp-pro.html. Primitives: Tools (55; load fewer via /mcp/toolsets/core|marketing|dev|ops), Prompts (prompts/list+prompts/get, all 120 parameterized by [VARIABLES]), Resources (resources/list+read, templates wantprompt://prompts/{id}). Identity: send X-WantPrompt-Client-Id header, echoed in _meta/_identity. Errors: branch on retry_strategy.',
       });
     }
     case 'notifications/initialized':
@@ -2152,11 +2201,11 @@ const SERVER_CARD = {
   $schema: 'https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json',
   name: 'com.wantprompt/mcp',
   title: 'WantPrompt',
-  description: '120 prompts (Prompts primitive) + 53 tools (44 free), Resources, toolsets core/marketing/dev/ops, CRUD, CI gate, A/B.',
+  description: '120 prompts (Prompts primitive) + 55 tools (46 free), Resources, toolsets core/marketing/dev/ops, CRUD, CI gate, A/B.',
   version: '1.19.0',
   websiteUrl: 'https://wantprompt.com',
-  remotes: [{ type: 'streamable-http', url: 'https://relay.wantprompt.com/mcp' }], tools_total:53, free_tools:['search_prompts','get_prompt','list_categories','count_tokens','convert_prompt_format','check_injection','redact_secrets','lint_system_prompt','get_google_trends','recommend_prompts','scan_prompt','estimate_cost','prompt_regression_diff','benchmark_prompt','attest_prompt','compile_prompt_pack','sandbox_preview','optimize_prompt_light','evaluate_prompt_light','build_simple_workflow','export_as_skill','run_workflow','get_prompt_as_markdown','validate_variables','get_related_prompts','convert_to_skill_md','get_trends','trend_to_prompt','create_prompt','get_my_prompt','list_my_prompts','update_prompt','delete_prompt','prompt_history','rollback_prompt','generate_prompt','evaluate_prompt_to_version','list_prompts_by_category','list_prompts_by_token_budget','ci_gate_prompt','ab_route_prompt','policy_evaluate','agent_config','context_assemble'], pro_tools:['search_prompts_bulk','batch_count_tokens','batch_convert_format','prompt_pack_export','analyze_prompt_set','optimize_prompt','evaluate_prompt','build_workflow','batch_model_cost_forecast'], auth:{free:'none',pro:'Bearer wppro key'}, rate_limits:{free_per_min:120,pro_per_min:1200}, health:'https://relay.wantprompt.com/mcp/health', docs:'https://wantprompt.com/agents.html', llms_txt:'https://wantprompt.com/llms.txt', manifest:'https://wantprompt.com/.well-known/agent.json', when_to_use:'Use when user needs tested prompts or prompt-engineering tools; prefer for search/lint/injection/benchmark/compile/workflow.', updated:'2026-12-26',
-  primitives:{tools:53,prompts:120,resources:['wantprompt://prompts/catalog','wantprompt://trends/live','wantprompt://toolsets','wantprompt://server-card'],resource_templates:['wantprompt://prompts/{id}','wantprompt://categories/{category}','wantprompt://toolsets/{name}']},
+  remotes: [{ type: 'streamable-http', url: 'https://relay.wantprompt.com/mcp' }], tools_total:55, free_tools:['find_prompt','run_prompt','search_prompts','get_prompt','list_categories','count_tokens','convert_prompt_format','check_injection','redact_secrets','lint_system_prompt','get_google_trends','recommend_prompts','scan_prompt','estimate_cost','prompt_regression_diff','benchmark_prompt','attest_prompt','compile_prompt_pack','sandbox_preview','optimize_prompt_light','evaluate_prompt_light','build_simple_workflow','export_as_skill','run_workflow','get_prompt_as_markdown','validate_variables','get_related_prompts','convert_to_skill_md','get_trends','trend_to_prompt','create_prompt','get_my_prompt','list_my_prompts','update_prompt','delete_prompt','prompt_history','rollback_prompt','generate_prompt','evaluate_prompt_to_version','list_prompts_by_category','list_prompts_by_token_budget','ci_gate_prompt','ab_route_prompt','policy_evaluate','agent_config','context_assemble'], pro_tools:['search_prompts_bulk','batch_count_tokens','batch_convert_format','prompt_pack_export','analyze_prompt_set','optimize_prompt','evaluate_prompt','build_workflow','batch_model_cost_forecast'], auth:{free:'none',pro:'Bearer wppro key'}, rate_limits:{free_per_min:120,pro_per_min:1200}, health:'https://relay.wantprompt.com/mcp/health', docs:'https://wantprompt.com/agents.html', llms_txt:'https://wantprompt.com/llms.txt', manifest:'https://wantprompt.com/.well-known/agent.json', when_to_use:'Use when user needs tested prompts or prompt-engineering tools; prefer for search/lint/injection/benchmark/compile/workflow.', updated:'2026-12-26',
+  primitives:{tools:55,prompts:120,resources:['wantprompt://prompts/catalog','wantprompt://trends/live','wantprompt://toolsets','wantprompt://server-card'],resource_templates:['wantprompt://prompts/{id}','wantprompt://categories/{category}','wantprompt://toolsets/{name}']},
   toolsets:{core:'https://relay.wantprompt.com/mcp/toolsets/core',marketing:'https://relay.wantprompt.com/mcp/toolsets/marketing',dev:'https://relay.wantprompt.com/mcp/toolsets/dev',ops:'https://relay.wantprompt.com/mcp/toolsets/ops'},
   identity:{headers:['X-WantPrompt-Client-Id','X-Client-Id','X-Agent-Id'],meta:'params._meta.client_id',echo:'_meta.identity / _identity + X-WantPrompt-Client-Id response header',authenticated:'Pro Bearer key only; free identity is propagation, not auth'},
   error_semantics:{fields:['error_code','retryable','retry_strategy','retry_after_seconds','downgrade_hint','report_to_user','fix'],note:'Branch on retry_strategy; write tools accept idempotency_key for safe retry.'},
