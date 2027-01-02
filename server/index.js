@@ -77,13 +77,19 @@ function rpcKey(buf){try{const m=JSON.parse(buf.toString("utf8"));if(Array.isArr
 }catch(e){}return null}
 function latRecord(ms){latHist.n++;latHist.sum+=ms;latHist.max=Math.max(latHist.max,ms);
  for(const b of [50,100,250,500,1000,2500])if(ms<=b){latHist.buckets[b]++;return}latHist.buckets.inf++}
-function sendCached(req,res,e,tag,t0){const ae=req.headers["accept-encoding"]||"";
- const useBr=e.br&&ae.includes("br"),useGz=!useBr&&e.gz&&ae.includes("gzip");
+function rpcId(buf){try{const m=JSON.parse(buf.toString("utf8"));return Array.isArray(m)?undefined:m.id}catch(e){return undefined}}
+function sendCached(req,res,e,tag,t0,id){const ae=req.headers["accept-encoding"]||"";
+ // Cached body carries the FIRST caller's JSON-RPC id; rewrite to this
+ // request's id or strict clients (Glama) time out waiting for their id.
+ let body=e.body;
+ if(id!==undefined){try{const o=JSON.parse(body.toString("utf8"));if(o&&typeof o==="object"&&!Array.isArray(o)&&o.id!==id){o.id=id;body=Buffer.from(JSON.stringify(o))}}catch(_){}}
+ const rewritten=body!==e.body;
+ const useBr=!rewritten&&e.br&&ae.includes("br"),useGz=!rewritten&&!useBr&&e.gz&&ae.includes("gzip");
  res.writeHead(e.status,{"content-type":"application/json","access-control-allow-origin":"*",
   "x-relay-cache":tag,"x-cache-age-ms":String(Date.now()-e.at),
   "server-timing":`cache;dur=${Date.now()-t0}`,"cache-control":"public, max-age=60, stale-while-revalidate=300",
   ...(useBr?{"content-encoding":"br"}:useGz?{"content-encoding":"gzip"}:{}),"vary":"accept-encoding"});
- res.end(useBr?e.br:useGz?e.gz:e.body)}
+ res.end(useBr?e.br:useGz?e.gz:body)}
 
 
 function rid() { return "job_" + crypto.randomUUID(); }
@@ -443,10 +449,10 @@ const server = http.createServer((req, res) => {
       const CRUD = ["create_prompt","get_my_prompt","list_my_prompts","update_prompt","delete_prompt","prompt_history","rollback_prompt","evaluate_prompt_to_version","ci_gate_prompt","ab_route_prompt","agent_config"];
       if (CRUD.includes(toolName)) { req._buf = buf; /* fall through to mailbox below via re-dispatch */
         return mailboxDispatch(req, res, u, ip, bucket, path); }
-      const t0=Date.now(); const ck=rpcKey(buf);
+      const t0=Date.now(); const ck=rpcKey(buf); const reqId=rpcId(buf);
       if(ck){const e=rpcCache.get(ck);
-        if(e&&Date.now()-e.at<60000){latHist.hits++;latRecord(Date.now()-t0);return sendCached(req,res,e,"HIT",t0)}
-        if(rpcInflight.has(ck)){latHist.coalesced++;rpcInflight.get(ck).push({req,res,t0});return}
+        if(e&&Date.now()-e.at<60000){latHist.hits++;latRecord(Date.now()-t0);return sendCached(req,res,e,"HIT",t0,reqId)}
+        if(rpcInflight.has(ck)){latHist.coalesced++;rpcInflight.get(ck).push({req,res,t0,id:reqId});return}
         rpcInflight.set(ck,[]);}
       const { Readable } = require("stream");
       const fake = Readable.from([buf]);
@@ -460,7 +466,7 @@ const server = http.createServer((req, res) => {
             gz:zlib.gzipSync(body,{level:9}),br:zlib.brotliCompressSync(body)};
             if(rpcCache.size>=256)rpcCache.delete(rpcCache.keys().next().value);
             rpcCache.set(ck,e);
-            for(const w of rpcInflight.get(ck)||[])sendCached(w.req,w.res,e,"COALESCED",w.t0);}
+            for(const w of rpcInflight.get(ck)||[])sendCached(w.req,w.res,e,"COALESCED",w.t0,w.id);}
           rpcInflight.delete(ck);
           try{res.setHeader("server-timing",`embed;dur=${ms}`);res.setHeader("x-relay-cache","MISS")}catch(_){}
           return oe(c,...a)};}
